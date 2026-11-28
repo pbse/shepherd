@@ -1,0 +1,6 @@
+interface:
+  display_name: "Shepherd"
+  short_description: "Carry one ticket to the base branch through two cross-model gates"
+  default_prompt: "Use $shepherd to take ABC-123 from pickup to merge."
+policy:
+  allow_implicit_invocation: false

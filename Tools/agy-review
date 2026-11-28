@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# agy-review — run a Gemini review through `agy` so that a skipped review FAILS LOUDLY.
+#
+# Why this exists: a plain `agy --print` that exceeds its print timeout exits 0 and prints
+#   {"status":"SUCCESS","response":""}
+# with the only evidence on stderr. A review that never happened is then indistinguishable
+# from a clean one, and the mandatory dual-review gate silently becomes a single reviewer.
+# This wrapper bakes in the correct flags and turns every silent failure into exit != 0.
+#
+# Model fallback: the primary is Gemini 4 Argon at medium effort, which finished full plan and
+# diff reviews in 3-10 minutes where Gemini 4 Carbon hit a 15-minute print timeout. Any Argon
+# failure restarts the review once on Carbon, under its own longer timeout. Both run at medium
+# effort because high timed out too often. Gemini models also return 429 RESOURCE_EXHAUSTED or 503 when Google's shared
+# capacity runs out (our project quota is nowhere near its limit), and agy then retries
+# silently for minutes, so the first 429/503 stops whichever attempt hits it (exit 7 when no
+# attempt is left). The caller's own fallback runs next instead of waiting out agy's retries.
+#
+# Usage:  agy-review <repo-or-worktree-path> <prompt-file>
+#         agy-review <repo-or-worktree-path> -            # prompt on stdin
+#         agy-review --models                             # the models a review can run, on its credentials
+#
+# On success: the review text goes to stdout, exit 0; stderr names the model that reviewed.
+# On any failure: a diagnosis goes to stderr, exit non-zero. Callers must not proceed.
+# Worst case is both attempts in full (25 minutes at the defaults), so run it in the background.
+#
+# Env:
+#   AGY_REVIEW_TIMEOUT           primary attempt's print timeout (default 10m)
+#   AGY_REVIEW_FALLBACK_TIMEOUT  fallback attempt's print timeout (default 15m)
+#   AGY_REVIEW_MODEL             primary model (default gemini-4-argon-medium)
+#   AGY_REVIEW_FALLBACK_MODEL    fallback model (default gemini-4-carbon-medium; empty disables)
+#   AGY_REVIEW_EFFORT            primary attempt's effort (default medium)
+#   AGY_REVIEW_FALLBACK_EFFORT   fallback attempt's effort (default AGY_REVIEW_EFFORT)
+
+set -uo pipefail
+
+TIMEOUT="${AGY_REVIEW_TIMEOUT:-10m}"
+FALLBACK_TIMEOUT="${AGY_REVIEW_FALLBACK_TIMEOUT:-15m}"
+MODEL="${AGY_REVIEW_MODEL:-gemini-4-argon-medium}"
+FALLBACK="${AGY_REVIEW_FALLBACK_MODEL-gemini-4-carbon-medium}"
+EFFORT="${AGY_REVIEW_EFFORT:-medium}"
+FALLBACK_EFFORT="${AGY_REVIEW_FALLBACK_EFFORT:-$EFFORT}"
+
+die() { printf 'agy-review: %s\n' "$1" >&2; exit "${2:-1}"; }
+
+# Listed the way a review runs agy, so a model name resolved against this list is one a review can use.
+if [ $# -eq 1 ] && [ "$1" = "--models" ]; then AGY_ADC_AUTH=1 exec agy --settings '{"modelProvider":""}' models; fi
+
+[ $# -eq 2 ] || die "usage: agy-review <repo-or-worktree-path> <prompt-file|->, or agy-review --models"
+
+REPO="$1"
+PROMPT_SRC="$2"
+
+[ -d "$REPO" ] || die "not a directory: $REPO"
+git -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 || die "not a git repo: $REPO"
+
+if [ "$PROMPT_SRC" = "-" ]; then
+  PROMPT="$(cat)"
+else
+  [ -f "$PROMPT_SRC" ] || die "prompt file not found: $PROMPT_SRC"
+  PROMPT="$(cat "$PROMPT_SRC")"
+fi
+# An empty prompt is agy's own ERROR path, but catching it here names the real cause
+# (usually a manifest written to a directory the caller was not actually in).
+[[ $PROMPT =~ [^[:space:]] ]] || die "prompt is empty — check the manifest path relative to $REPO"
+
+# Record the tree under review so the caller can confirm the right one was read.
+HEAD_SHA="$(git -C "$REPO" rev-parse --short HEAD)"
+BRANCH="$(git -C "$REPO" rev-parse --abbrev-ref HEAD)"
+
+OUT="$(mktemp)"; ERR="$(mktemp)"; LOG="$(mktemp)"; PID=""
+# Stops the running agy: TERM, up to 5 seconds to exit, then KILL, so one that ignores TERM cannot hang the wrapper.
+stop() {
+  [ -n "$PID" ] || return 0
+  kill "$PID" 2>/dev/null
+  for _ in 1 2 3 4 5; do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+  kill -9 "$PID" 2>/dev/null; wait "$PID" 2>/dev/null; PID=""
+}
+# The files go first, so a caller that kills this wrapper during stop() leaves none behind.
+trap 'rm -f "$OUT" "$ERR" "$LOG"; stop' EXIT
+trap 'exit 130' INT TERM
+
+# attempt <model> <print-timeout> <effort>: on success RESPONSE is set and it returns 0; on failure
+# REASON is set and it returns the exit code to report.
+attempt() {
+  local model="$1" limit="$2" effort="$3" rc status
+  printf 'agy-review: attempt %s started\n' "$model" >&2
+  # Without a stated deadline the agent keeps exploring until the print timeout kills it.
+  local prompt="$PROMPT"$'\n\n'"BUDGET: this run is killed after $limit. Start from the diff, read only what a finding needs, do not launch sub-agents, and write the final answer well before the limit."
+  : >"$OUT"; : >"$ERR"; : >"$LOG"
+  # `cd` is load-bearing: agy reads the working directory, and a caller that relies on an
+  # inherited cwd can review a different tree while reporting success.
+  # Vertex AI on Application Default Credentials; the empty modelProvider overrides a settings.json pinned to the Gemini API key.
+  ( cd "$REPO" && AGY_ADC_AUTH=1 exec agy \
+      --settings '{"modelProvider":""}' \
+      --model "$model" \
+      --effort "$effort" \
+      --mode plan \
+      --sandbox \
+      --dangerously-skip-permissions \
+      --output-format json \
+      --print-timeout "$limit" \
+      --log-file "$LOG" \
+      -p "$prompt" ) </dev/null >"$OUT" 2>"$ERR" &
+  PID=$!
+  while kill -0 "$PID" 2>/dev/null; do
+    if grep -qE 'Run: attempt [0-9]+ failed \(Error (429|503)' "$LOG"; then
+      stop
+      REASON="capacity error, stopped on the first one: $(grep -m1 -oE 'Error (429|503)[^)]*' "$LOG")"
+      return 7
+    fi
+    sleep 2
+  done
+  wait "$PID"; rc=$?; PID=""
+
+  if grep -qi 'print timeout' "$ERR"; then
+    REASON="hit its print timeout ($limit), the review did NOT complete. stderr: $(tr '\n' ' ' <"$ERR")"; return 3
+  fi
+  # agy's own exit gets one code, so 1 and 3-7 only ever mean this wrapper's own findings.
+  [ $rc -eq 0 ] || { REASON="agy exited $rc. stderr: $(tr '\n' ' ' <"$ERR")"; return 8; }
+  status="$(jq -rs 'if length == 1 and (.[0] | type == "object") then .[0].status // "MISSING" else "" end' <"$OUT" 2>/dev/null)" || status=""
+  [ -n "$status" ] && [ "$status" != "MISSING" ] || { REASON="stdout was not a single JSON object: $(head -c 300 "$OUT")"; return 4; }
+  [ "$status" = "SUCCESS" ] || { REASON="status=$status: $(jq -r '.error // "no error field"' <"$OUT")"; return 5; }
+  RESPONSE="$(jq -r '.response // ""' <"$OUT")"
+  # The whole point: SUCCESS with an empty body is the silent-skip shape.
+  [[ $RESPONSE =~ [^[:space:]] ]] || { REASON="SUCCESS with an EMPTY response, the review did not run"; return 6; }
+}
+
+# Started and exit lines per model, so a caller that kills this wrapper still sees which model was running. A review
+# reaches stdout before its exit-0 line, so a caller that sees that line can read the verdict.
+run_try() {
+  local t0=$SECONDS
+  attempt "$1" "$2" "$3"; RC=$?
+  # A review that cannot be written is no review: stop with 8 before an exit-0 line could claim one.
+  [ $RC -ne 0 ] || printf '%s\n' "$RESPONSE" || die "could not write the review to stdout" 8
+  printf 'agy-review: attempt %s exit %s %ss\n' "$1" "$RC" $((SECONDS - t0)) >&2
+}
+USED="$MODEL"
+run_try "$MODEL" "$TIMEOUT" "$EFFORT"
+if [ $RC -ne 0 ] && [ -n "$FALLBACK" ] && [ "$FALLBACK" != "$MODEL" ]; then
+  printf 'agy-review: %s failed (%s); falling back to %s\n' "$MODEL" "$REASON" "$FALLBACK" >&2
+  USED="$FALLBACK"
+  run_try "$FALLBACK" "$FALLBACK_TIMEOUT" "$FALLBACK_EFFORT"
+fi
+if [ $RC -ne 0 ]; then
+  KEPT="${TMPDIR:-/tmp}/agy-review-last-failure.log"; cp "$LOG" "$KEPT" 2>/dev/null
+  die "$USED: $REASON. agy log kept at $KEPT. Treat this as a failed gate, not a clean review." "$RC"
+fi
+
+printf 'agy-review: reviewed %s @ %s with %s (%s chars)\n' "$BRANCH" "$HEAD_SHA" "$USED" "${#RESPONSE}" >&2

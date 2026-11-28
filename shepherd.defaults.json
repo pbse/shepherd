@@ -1,0 +1,119 @@
+{
+	"base": "main",
+	"remote": "origin",
+	"plansDir": "docs/plans",
+	"tmpDir": ".shepherd/tmp",
+	"rules": [],
+	"authors": {
+		"claude": "anthropic",
+		"codex": "openai"
+	},
+	"plan": {
+		"count": 2,
+		"bar": 38,
+		"seats": {
+			"gemini": {
+				"runner": "agy",
+				"model": "gemini-*-neon",
+				"effort": "high",
+				"minutes": 15,
+				"fallback": {
+					"model": "gemini-*-argon",
+					"effort": "medium",
+					"minutes": 10
+				}
+			},
+			"codex": {
+				"runner": "codex",
+				"model": "gpt-*-astra",
+				"effort": "medium",
+				"minutes": 30
+			},
+			"claude": {
+				"runner": "claude",
+				"model": "fable",
+				"effort": "medium",
+				"minutes": 30,
+				"fallback": {
+					"model": "opus"
+				}
+			}
+		}
+	},
+	"diff": {
+		"count": 2,
+		"seats": {
+			"gemini": {
+				"runner": "agy",
+				"model": "gemini-*-neon",
+				"effort": "high",
+				"minutes": 20,
+				"fallback": {
+					"model": "gemini-*-argon",
+					"effort": "medium",
+					"minutes": 10
+				}
+			},
+			"codex": {
+				"runner": "codex",
+				"model": "gpt-*-sol",
+				"effort": "high",
+				"minutes": 30
+			},
+			"claude": {
+				"runner": "claude",
+				"model": "opus",
+				"effort": "high",
+				"minutes": 30,
+				"fallback": {
+					"model": "fable"
+				}
+			}
+		}
+	},
+	"decision": {
+		"by": "jev-1.13.0",
+		"after": 2,
+		"ceiling": 5,
+		"stages": [
+			"plan",
+			"diff"
+		],
+		"accept": 0.6,
+		"acceptImplement": 0.9,
+		"margin": 0.2
+	},
+	"simplify": {
+		"line": "Ponytail",
+		"skill": "ponytail:ponytail-review"
+	},
+	"tracker": {
+		"kind": "linear",
+		"states": {
+			"started": "In Progress",
+			"review": "In Review",
+			"done": "Done"
+		}
+	},
+	"workspace": {
+		"create": "git worktree add -b {branch} {path} {baseRef}",
+		"remove": "git worktree remove {path} && git branch -D {branch}"
+	},
+	"precheck": {
+		"budgetMinutes": 12,
+		"env": {},
+		"steps": [],
+		"tests": null
+	},
+	"testFiles": [
+		"**/*.test.ts",
+		"**/*.test.tsx",
+		"**/e2e/**/*.spec.ts",
+		"**/e2e/**/*.spec.tsx",
+		"**/__snapshots__/*.snap"
+	],
+	"generated": [],
+	"merge": {
+		"command": "gh pr merge {pr} --squash --delete-branch --match-head-commit {sha}"
+	}
+}

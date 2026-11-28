@@ -1,0 +1,632 @@
+// Shepherd's settings and reviewer roster (SKILL.md, Reviewer roster): the settings check, who reviews, the newest listed
+// version of each model, the model check, attempt outcomes and the Seats record line. Pure, so gate.ts, precheck.ts,
+// metrics.ts and roster.test.ts share it.
+
+export type Stage = "plan" | "diff";
+export type Runner = "codex" | "claude" | "agy" | "command";
+export type Seat = {
+	family: string;
+	runner: Runner;
+	model: string;
+	effort: string;
+	minutes: number;
+	command?: string[];
+	fallback?: { model: string; effort?: string; minutes?: number } | null;
+};
+type StageSeats = { count: number; order?: string[]; seats: Record<string, Seat> };
+// Who decides after failed rounds: "owner", a TypeSafe model (jev-...), an OpenAI Decisions model (gpt-...), or a command.
+export type Decider = string | { command: string[] };
+export type Settings = {
+	base: string;
+	remote: string;
+	plansDir: string;
+	tmpDir: string;
+	rules: string[];
+	authors: Record<string, string>;
+	plan: StageSeats & { bar: number };
+	diff: StageSeats;
+	decision: {
+		by: Decider;
+		after: number | Record<Stage, number>;
+		ceiling: number | Record<Stage, number>;
+		stages: Stage[];
+		accept: number;
+		acceptImplement: number;
+		margin: number;
+		keyFile?: string;
+	};
+	simplify: { line: string; skill?: string } | null;
+	tracker: { kind: "linear" | "github"; states: { started: string; review: string; done: string } };
+	workspace: { create: string; remove: string };
+	precheck: {
+		budgetMinutes: number;
+		env: Record<string, string>;
+		steps: { name: string; run: string }[];
+		tests: null | { run: string; select?: string; report: "vitest" | "none"; msPerFile: number; first: string[]; history?: { workflow: string; job: string } | null };
+	};
+	testFiles: string[];
+	generated: { paths: string[]; step: string }[];
+	merge: { command: string };
+};
+export type Listing = { id: string; efforts?: string[] }[];
+export type Outcome = "PASS" | "FAIL" | "timeout" | "capacity" | "error" | "cancelled";
+export type SeatEntry = { model: string; effort: string; outcome: Outcome; seconds?: number };
+
+// A built-in runner's model family; a command seat names its own. No seat reviews work its own family wrote (rule 1).
+const RUNNER_FAMILY: Record<string, string> = { codex: "openai", claude: "anthropic", agy: "google" };
+// `claude --help`: --effort low, medium, high, xhigh, max. Nothing lists which Claude model serves which effort.
+const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const isObject = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
+const named = (v: unknown): v is string => typeof v === "string" && v !== "";
+const whole = (v: unknown) => Number.isInteger(v) && (v as number) > 0;
+const unit = (v: unknown) => typeof v === "number" && v > 0 && v <= 1;
+const list = (v: unknown) => Array.isArray(v) && v.every(named);
+export const perStage = (v: number | Record<Stage, number>, stage: Stage) => (typeof v === "number" ? v : v[stage]);
+export const deciderName = (by: Decider) => (typeof by === "string" ? by : `command:${by.command[0]}`);
+
+// The settings files merged in order, field by field: an object merges, anything else replaces, and null removes a
+// seat, a fallback or an optional section. A key nobody reads is refused, so a typo cannot fall back to a default
+// unnoticed, and every field present must be valid. Refuses with the setting's path.
+export function loadSettings(...layers: unknown[]): Settings {
+	const merge = (a: unknown, b: unknown): unknown =>
+		isObject(a) && isObject(b)
+			? Object.fromEntries([...new Set([...Object.keys(a), ...Object.keys(b)])].map((k) => [k, k in b ? merge(a[k], b[k]) : a[k]]))
+			: b === undefined
+				? a
+				: b;
+	const s = structuredClone(layers.reduce(merge)) as any;
+	const fail = (path: string, why: string): never => {
+		throw new Error(`setting ${path}: ${why}`);
+	};
+	// Each field of an object: [check, what it must be]; a trailing "?" on the name makes it optional.
+	type Field = [(v: any) => boolean, string];
+	const check = (obj: unknown, path: string, fields: Record<string, Field>) => {
+		if (!isObject(obj)) return fail(path, "missing or not an object");
+		const names = Object.keys(fields).map((k) => k.replace(/\?$/, ""));
+		for (const key of Object.keys(obj)) if (!names.includes(key)) fail(`${path}.${key}`, "unknown key");
+		for (const [raw, [ok, what]] of Object.entries(fields)) {
+			const key = raw.replace(/\?$/, "");
+			if (!(key in obj) || obj[key] === undefined) raw.endsWith("?") || fail(`${path}.${key}`, "missing");
+			else if (!ok(obj[key])) fail(`${path}.${key}`, `must be ${what}`);
+		}
+		return obj;
+	};
+	const any: Field = [() => true, ""];
+	const text: Field = [named, "a non-empty string"];
+	const texts: Field = [list, "a list of strings"];
+	const count: Field = [whole, "a positive whole number"];
+	const stages = (v: any) => whole(v) || (isObject(v) && whole(v.plan) && whole(v.diff) && Object.keys(v).length === 2);
+	check(s, "(top)", {
+		base: text, remote: [(v) => typeof v === "string", 'a remote name, or "" for a local base branch'], plansDir: text, tmpDir: text, rules: texts,
+		authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
+	});
+	if (!isObject(s.authors) || !Object.keys(s.authors).length || !Object.values(s.authors).every(named)) fail("authors", "must map each author name to its model family");
+	for (const stage of ["plan", "diff"] as const) {
+		const bar: Record<string, Field> = stage === "plan" ? { bar: [(v) => Number.isInteger(v) && v >= 0 && v <= 40, "a whole number from 0 to 40"] } : {};
+		check(s[stage], stage, { count, "order?": texts, seats: [isObject, "an object of seats"], ...bar });
+		for (const name of Object.keys(s[stage].seats)) if (s[stage].seats[name] === null) delete s[stage].seats[name];
+		for (const [name, seat] of Object.entries<any>(s[stage].seats)) {
+			const path = `${stage}.seats.${name}`;
+			if (isObject(seat) && !("family" in seat) && RUNNER_FAMILY[seat.runner]) seat.family = RUNNER_FAMILY[seat.runner];
+			check(seat, path, {
+				family: text, runner: [(v) => ["codex", "claude", "agy", "command"].includes(v), "codex, claude, agy or command"],
+				model: [named, "a model name or pattern"], effort: [named, "an effort"], minutes: count,
+				"command?": [(v) => list(v) && v.length > 0, "a command as a list of strings"], "fallback?": any,
+			});
+			if ((seat.runner === "command") !== !!seat.command) fail(`${path}.command`, "is for the command runner, which needs it");
+			if (seat.fallback == null) {
+				delete seat.fallback;
+				continue;
+			}
+			if (!["claude", "agy"].includes(seat.runner)) fail(`${path}.fallback`, `the ${seat.runner} runner has no fallback`);
+			check(seat.fallback, `${path}.fallback`, { model: [named, "a model name or pattern"], "effort?": [named, "an effort"], "minutes?": count });
+		}
+		const names = Object.keys(s[stage].seats);
+		if (s[stage].order && (s[stage].order.length !== names.length || !names.every((n) => s[stage].order.includes(n)))) fail(`${stage}.order`, `must name each seat once: ${names.join(", ")}`);
+	}
+	const d = check(s.decision, "decision", {
+		by: [(v) => (named(v) && /^(owner$|jev-|gpt-)/.test(v)) || (isObject(v) && list(v.command) && v.command.length > 0 && Object.keys(v).length === 1), 'owner, a jev-... or gpt-... model, or {"command": [...]}'],
+		after: [stages, "a positive whole number, or one each for plan and diff"], ceiling: [stages, "a positive whole number, or one each for plan and diff"],
+		stages: [(v) => Array.isArray(v) && v.every((x) => x === "plan" || x === "diff"), "a list of plan and diff"],
+		accept: [unit, "a number above 0, up to 1"], acceptImplement: [unit, "a number above 0, up to 1"], margin: [unit, "a number above 0, up to 1"], "keyFile?": text,
+	});
+	for (const stage of ["plan", "diff"] as const) if (perStage(d.ceiling, stage) < perStage(d.after, stage)) fail("decision.ceiling", "must not be under decision.after");
+	if (s.simplify !== null) check(s.simplify, "simplify", { line: [(v) => named(v) && /^[A-Za-z][\w -]*$/.test(v), "a plain label"], "skill?": text });
+	check(s.tracker, "tracker", { kind: [(v) => v === "linear" || v === "github", "linear or github"], states: [isObject, "an object"] });
+	check(s.tracker.states, "tracker.states", { started: text, review: text, done: text });
+	check(s.workspace, "workspace", { create: text, remove: text });
+	check(s.precheck, "precheck", { budgetMinutes: count, env: [(v) => isObject(v) && Object.values(v).every((x) => typeof x === "string"), "an object of strings"], steps: [Array.isArray, "a list"], tests: any });
+	s.precheck.steps.forEach((step: unknown, i: number) => check(step, `precheck.steps[${i}]`, { name: [(v) => named(v) && !v.startsWith("unit tests"), 'a name that does not start with "unit tests"'], run: text }));
+	if (new Set(s.precheck.steps.map((x: any) => x.name)).size !== s.precheck.steps.length) fail("precheck.steps", "step names must differ");
+	if (s.precheck.tests !== null) {
+		check(s.precheck.tests, "precheck.tests", { run: text, "select?": text, report: [(v) => v === "vitest" || v === "none", "vitest or none"], msPerFile: count, first: texts, "history?": any });
+		if (s.precheck.tests.history != null) check(s.precheck.tests.history, "precheck.tests.history", { workflow: text, job: text });
+	}
+	if (!Array.isArray(s.generated)) fail("generated", "must be a list");
+	s.generated.forEach((g: any, i: number) => {
+		check(g, `generated[${i}]`, { paths: texts, step: text });
+		if (!s.precheck.steps.some((x: any) => x.name === g.step)) fail(`generated[${i}].step`, "must name a precheck step, whose command proves the generated files");
+	});
+	check(s.merge, "merge", { command: text });
+	return s as Settings;
+}
+
+// Rule 1: who reviews. A stage's seats in order, without the family that wrote the work, the first `count` of them.
+export function expectedSeats(s: Settings, stage: Stage, author: string): string[] | { error: string } {
+	const family = s.authors[author];
+	if (!family) return { error: `--author must be one of ${Object.keys(s.authors).join(", ")} (settings: authors)` };
+	const names = (s[stage].order ?? Object.keys(s[stage].seats)).filter((n) => s[stage].seats[n].family !== family);
+	if (names.length < s[stage].count) return { error: `${stage} needs ${s[stage].count} reviewers outside the ${family} family and has ${names.length} (${names.join(", ") || "none"})` };
+	return names.slice(0, s[stage].count);
+}
+// A path matcher over glob patterns (testFiles, generated paths, precheck.tests.first).
+export const matcher = (globs: string[]) => {
+	const compiled = globs.map((g) => new Bun.Glob(g));
+	return (p: string) => compiled.some((g) => g.match(p));
+};
+
+// A pattern's one `*` is a dotted version, and the highest wins in numeric order: gpt-6.2-sol > gpt-6.1-sol > gpt-6-sol >
+// gpt-5.6-sol, and 6.10 > 6.9. A pattern with no `*` matches only itself.
+export function newest(pattern: string, ids: string[]): string | undefined {
+	const re = new RegExp(`^${pattern.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("(\\d+(?:\\.\\d+)*)")}$`);
+	let best: { id: string; version: string } | undefined;
+	for (const id of ids) {
+		const m = id.match(re);
+		if (m && (!best || (m[1] ?? "").localeCompare(best.version, "en", { numeric: true }) > 0)) best = { id, version: m[1] ?? "" };
+	}
+	return best?.id;
+}
+
+// ~/.codex/models_cache.json: the models this account may pick, with their efforts; hidden ones are not offered.
+export const codexListing = (json: string): Listing =>
+	(JSON.parse(json).models ?? [])
+		.filter((m: any) => m.visibility === "list")
+		.map((m: any) => ({ id: m.slug, efforts: (m.supported_reasoning_levels ?? []).map((level: any) => level.effort) }));
+// `agy-review --models` (agy's model list): "<id>\t<name>" per line after a progress line; the effort is the ID's suffix.
+export const agyListing = (stdout: string): Listing =>
+	stdout
+		.split("\n")
+		.map((line) => line.split("\t")[0].trim())
+		.filter((id) => /^[a-z0-9][a-z0-9.-]*$/.test(id))
+		.map((id) => ({ id }));
+
+// The ID a runner will be asked for, or why not, from what that runner itself can show (AC4).
+export function resolve(runner: Runner, model: string, effort: string, listing: Listing = []): { id: string } | { error: string } {
+	// A command seat lists nothing: its model and effort are passed to the command as written.
+	if (runner === "command") return { id: model };
+	if (runner === "claude") {
+		if (!/^[a-z]+$/.test(model) && !/^claude-[a-z0-9.-]+$/.test(model)) return { error: `${model} is neither a Claude alias nor a full model ID` };
+		return CLAUDE_EFFORTS.includes(effort) ? { id: model } : { error: `claude has no effort ${effort} (${CLAUDE_EFFORTS.join(", ")})` };
+	}
+	const pattern = runner === "agy" ? `${model}-${effort}` : model;
+	const id = newest(pattern, listing.map((m) => m.id));
+	if (!id) return { error: `${runner} lists no ${pattern}` };
+	const efforts = listing.find((m) => m.id === id)?.efforts ?? [];
+	if (runner === "codex" && !efforts.includes(effort)) return { error: `${id} has no effort ${effort} (it lists ${efforts.join(", ") || "none"})` };
+	return { id };
+}
+
+// Provider overload only; a 429 is often a usage limit, and "529" elsewhere (a path) is not capacity (rule 3).
+export const CAPACITY = /API Error: 529\b(?:[^\n]*"type":\s*"overloaded_error"| [Oo]verloaded\b)/;
+// What a CLI's own output says: the review text, the diagnostic (a Claude is_error result joins it), and the model and
+// effort it ran: Claude's modelUsage keys, Codex's banner lines. agy and a command seat report neither.
+export function readOutput(runner: Runner, stdout: string, stderr: string) {
+	let text = stdout;
+	let diagnostic = stderr;
+	let served: string[] | null = null;
+	let servedEffort: string | undefined;
+	if (runner === "claude") {
+		try {
+			const j = JSON.parse(stdout);
+			text = j.is_error ? "" : String(j.result ?? "");
+			if (j.is_error) diagnostic += String(j.result ?? "");
+			if (j.modelUsage) served = Object.keys(j.modelUsage);
+		} catch {
+			text = "";
+		}
+	}
+	if (runner === "codex") {
+		served = stderr.match(/^model: (\S+)$/m)?.slice(1) ?? null;
+		servedEffort = stderr.match(/^reasoning effort: (\S+)$/m)?.[1];
+	}
+	return { text, diagnostic, served, servedEffort };
+}
+// A review's verdict: exactly one VERDICT line, reading PASS or FAIL.
+export function verdictOf(text: string): { verdict?: "PASS" | "FAIL"; lines: number } {
+	const lines = text.split("\n").filter((line) => /^[*`\s]*VERDICT:/.test(line));
+	const verdict = lines.length === 1 ? lines[0].match(/^[*`\s]*VERDICT:\s*(PASS|FAIL)[*`\s]*$/)?.[1] : undefined;
+	return { verdict: verdict as "PASS" | "FAIL" | undefined, lines: lines.length };
+}
+
+// The plan scorecard gate.ts puts in every plan prompt (SKILL.md rule 4a): four axes, 0-10 each; the bar per seat is the plan.bar setting.
+export const AXES = ["Correctness", "Blast radius", "Delivery effort and reuse", "Proof of outcome"];
+const SCORES = new RegExp(`^[*\`\\s]*SCORES:[*\`\\s]*${AXES.map((a) => `${a} (\\d+)(?:\\s*/\\s*10)?`).join(",\\s*")}[*\`\\s.]*$`, "i");
+export const COUNT = /^[*`\s]*BLOCKING:[*`\s]*(\d+)[*`\s]*$/;
+// An answer's BLOCKING finding lines: each line that opens with BLOCKING, apart from the count line.
+export const blockingLines = (text: string) => text.split("\n").filter((l) => /^[*`\s-]*BLOCKING\b/.test(l) && !COUNT.test(l));
+// Each BLOCKING finding whole: its line and every line beneath it, up to the next finding, footer line, heading or rule.
+export function blockingFindings(text: string): string[] {
+	const found: string[][] = [];
+	let open = false;
+	for (const l of text.split("\n")) {
+		if (blockingLines(l).length) open = found.push([l]) > 0;
+		else if (/^[*`\s-]*(BLOCKING|NOTE|VERDICT|SCORES|Could not verify)\b|^\s*(#|(---|\*\*\*)\s*$)/.test(l)) open = false;
+		else if (open) found.at(-1)?.push(l);
+	}
+	return found.map((f) => f.join("\n").trimEnd());
+}
+// A plan answer's scores and BLOCKING count, checked against its finding lines and its verdict; never inferred.
+export function planCard(text: string, verdict: string, bar: number): { scores: number[]; total: number; blocking: number } | { error: string } {
+	const lines = text.split("\n");
+	const scored = lines.filter((l) => /^[*`\s]*SCORES:/i.test(l));
+	const counts = lines.flatMap((l) => l.match(COUNT)?.[1] ?? []);
+	const findings = blockingLines(text).length;
+	if (scored.length !== 1) return { error: `${scored.length} SCORES lines, need one` };
+	const scores = scored[0].match(SCORES)?.slice(1).map(Number);
+	if (!scores || scores.some((s) => s > 10)) return { error: `SCORES must read ${AXES.map((a) => `${a} <0-10>`).join(", ")}` };
+	if (counts.length !== 1) return { error: `${counts.length} BLOCKING count lines, need one` };
+	const blocking = Number(counts[0]);
+	const total = scores.reduce((a, b) => a + b, 0);
+	if (blocking !== findings) return { error: `BLOCKING: ${blocking} with ${findings} BLOCKING findings` };
+	if ((verdict === "FAIL") !== blocking > 0) return { error: `VERDICT: ${verdict} with BLOCKING: ${blocking}` };
+	if (verdict === "PASS" && total < bar) return { error: `VERDICT: PASS at ${total}/40, under ${bar}` };
+	return { scores, total, blocking };
+}
+// A review's "Could not verify" list: from a line that starts with it, as a heading or inline, to a blank line after
+// content, a SCORES, BLOCKING or VERDICT line, or a heading. A list of only "none" is nothing.
+export function unverifiedOf(text: string): string | undefined {
+	const lines = text.split("\n");
+	const at = lines.findIndex((l) => /^[#>*_`\s-]*(?:\d+[.)]\s*)?could not verify\b[^:]*:/i.test(l));
+	if (at < 0) return undefined;
+	const list = [lines[at].replace(/^[^:]*:[*_`]*\s*/, "")];
+	for (const l of lines.slice(at + 1)) {
+		if (/^[*`\s]*(?:SCORES|BLOCKING|VERDICT):/.test(l) || /^#/.test(l)) break;
+		if (l.trim()) list.push(l);
+		else if (list.join("").trim()) break;
+	}
+	const joined = list.join("\n").trim();
+	return joined && !/^[-*\s]*none\.?$/i.test(joined) ? joined : undefined;
+}
+// Why a plan round is no pass, one entry per gap. A pass needs every expected seat (rule 1; a waived one is a gap) at
+// PASS with no BLOCKING finding and the bar, each on the model it asked for.
+export function planGaps(seats: any[], expected: string[], bar: number): string[] {
+	return expected.flatMap((name) => {
+		const s = seats.find((x) => x.seat === name);
+		const c = s?.card;
+		const why = !s
+			? "not seated"
+			: !s.verdict
+				? "no answer"
+				: !c
+					? "no scorecard"
+					: s.verdict !== "PASS" || c.blocking
+						? `${c.total}/40, ${c.blocking} blocking`
+						: c.total < bar
+							? `${c.total}/40`
+							: unexplained(s.attempts?.at(-1) ?? {});
+		return why ? [`${name}: ${why}`] : [];
+	});
+}
+// The PR's Plan: line: the decision, only when it binds to the latest plan round (run).
+export function planLine(decision: any, run?: number): string {
+	const split = decision?.outcome === "split";
+	if (run === undefined) return split ? `Plan: split from ${decision.from} plan run ${decision.fromRun} (${decision.fromOutcome}), plan ${decision.plan}` : "Plan: none";
+	if (split || decision?.run !== run) return `Plan: none for plan run ${run}`;
+	if (decision.outcome === "override")
+		return [`Plan: override of run ${run} on "${decision.words}"; open: ${decision.open.join("; ")}`, ...(decision.tasks ?? []).map((t: string) => `Plan task: ${t}`)].join("\n");
+	const limits = decision.limits ? `; limits checked: ${decision.limits}` : "";
+	return `Plan: pass run ${run} (${decision.seats.map((s: any) => `${s.seat} ${s.total}/40`).join(", ")})${limits}`;
+}
+// agy-review brackets each try with started and exit lines; a try with no exit line was cut short. Each try is judged
+// by its own exit line, and only a cut-short one by the gate's timer or the operator's stop.
+export function agyTries(stderr: string, effortOf: (model: string) => string, verdict: string | undefined, timerFired: boolean, stopped = false) {
+	return [...stderr.matchAll(/^agy-review: attempt (\S+) started$/gm)].map(([, model]) => {
+		const done = stderr.match(new RegExp(`^agy-review: attempt ${model.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} exit (\\d+) (\\d+)s$`, "m"));
+		const exit = done ? +done[1] : undefined;
+		return { model, effort: effortOf(model), exit, seconds: done ? +done[2] : undefined, outcome: tryOutcome(exit, verdict, timerFired, stopped) };
+	});
+}
+// What one Codex or Claude process amounts to. Only Claude's own 529 is capacity, since a Codex transcript can quote the
+// text it read, and an attempt that did not answer names no served model.
+export function judge(
+	runner: Runner,
+	a: { why?: string; timedOut?: boolean; verdict?: string; diagnostic: string; served: string[] | null; servedEffort?: string },
+) {
+	const capacity = runner === "claude" && !!a.why && CAPACITY.test(a.diagnostic);
+	return {
+		capacity,
+		outcome: outcome({ capacity, timedOut: a.timedOut, why: a.why, verdict: a.verdict }),
+		served: a.why ? null : a.served,
+		servedEffort: a.why ? undefined : a.servedEffort,
+	};
+}
+// The served model that answered the request (Claude may list helper models beside it), else the first one named.
+export const servedModel = (served: string[], requested = "") =>
+	served.find((m) => m === requested || m.startsWith(`claude-${requested}-`)) ?? served[0];
+
+const validVerdict = (v: string | undefined): Outcome | undefined => (v === "PASS" || v === "FAIL" ? v : undefined);
+// One Codex or Claude process: failure evidence first (the 529 check reads a decoded Claude is_error), then its verdict.
+export function outcome(a: { capacity?: boolean; timedOut?: boolean; why?: string; verdict?: string }): Outcome {
+	if (a.capacity) return "capacity";
+	if (a.timedOut) return "timeout";
+	return (!a.why && validVerdict(a.verdict)) || "error";
+}
+// One agy try, from its own `exit <rc> <s>s` line: 7 capacity, 3 print timeout, 0 the seat's validated verdict, else
+// error. With no exit line the try was cut short, and only the wrapper's evidence can say how: the operator's stop
+// (cancelled, which says nothing about the model), the gate's timer, or neither.
+export function tryOutcome(exit: number | undefined, verdict: string | undefined, timerFired: boolean, stopped = false): Outcome {
+	if (exit === undefined) return stopped ? "cancelled" : timerFired ? "timeout" : "error";
+	if (exit === 7) return "capacity";
+	if (exit === 3) return "timeout";
+	return (exit === 0 && validVerdict(verdict)) || "error";
+}
+
+// Why the attempt that gave a seat's verdict does not prove the model it asked for, or undefined when it does (AC5).
+// agy and a command seat name no served model, and a receipt from before this check has no request; none can be checked.
+export function unexplained(a: { runner?: Runner; requested?: string; effort?: string; served?: string[] | null; servedEffort?: string }) {
+	if (!a.requested || a.runner === "agy" || a.runner === "command") return undefined;
+	const served = a.served ?? [];
+	if (!served.length) return `asked for ${a.requested} and its output names no model`;
+	const alias = a.runner === "claude" && /^[a-z]+$/.test(a.requested);
+	if (!(alias ? served.some((m) => m.startsWith(`claude-${a.requested}-`)) : served.includes(a.requested)))
+		return `asked for ${a.requested} and was served ${served.join(", ")}`;
+	if (a.runner === "codex" && a.servedEffort !== a.effort) return `asked for effort ${a.effort} and ran at ${a.servedEffort ?? "an unreported effort"}`;
+	return undefined;
+}
+
+// Receipts from before the roster settings name a Claude seat fable or opus and joined served models with "+".
+const CLAUDE_SEATS = ["claude", "fable", "opus"];
+// A completed seat's reviewer as shown in Reviewers: the model that answered (an old Fable seat's fallback answered as
+// opus), never Claude's helper models beside it.
+export function reviewerName(seat: { seat: string; model?: string; attempts?: { seat?: string }[] }) {
+	const [name = "", ...rest] = String(seat.model ?? "").split(" ");
+	const asked = seat.attempts?.at(-1)?.seat ?? seat.seat;
+	return name.includes("+") ? [servedModel(name.split("+"), asked), ...rest].join(" ") : String(seat.model ?? "");
+}
+// Every attempt in the receipts, stopped rounds included, one entry per agy try. A failure is charged to its request,
+// an answer to the model that gave it, and only a Claude seat can be out of capacity, whatever an old receipt says.
+export function seatEntries(receipts: any[]): SeatEntry[] {
+	const entries: SeatEntry[] = [];
+	for (const r of receipts.filter((r) => r.kind === "gate"))
+		for (const a of r.seats.flatMap((s: any) => (s.attempts ?? []).map((a: any) => ({ seat: s.seat, ...a })))) {
+			const [shown = "", ...rest] = String(a.model ?? "").split(" ");
+			const effort = a.effort ?? rest.at(-1) ?? "?";
+			const timer = a.timedOut ?? /ceiling/.test(a.why ?? "");
+			// Only a Gemini seat has tries: the old gate parsed every runner's stderr, where a transcript can quote try lines.
+			const tries = a.runner === "agy" || (!a.runner && a.seat === "gemini") ? (a.tries ?? []) : [];
+			for (const t of tries)
+				entries.push({ model: t.model, effort: t.effort ?? effort, outcome: t.outcome ?? tryOutcome(t.exit, a.why ? undefined : a.verdict, timer), seconds: t.seconds });
+			if (tries.length) continue;
+			const request = a.requested ?? (CLAUDE_SEATS.includes(a.seat) ? a.seat : shown.split("+")[0]);
+			const served = a.requested ? (a.served ?? []) : shown.split("+");
+			const claude = a.runner === "claude" || CLAUDE_SEATS.includes(a.seat);
+			entries.push({
+				model: !a.why && served.length ? servedModel(served, request) : request,
+				effort,
+				outcome: a.outcome ?? outcome({ capacity: claude && a.capacity, timedOut: timer, why: a.why, verdict: a.verdict }),
+				seconds: Math.round((a.end - a.start) / 1000),
+			});
+		}
+	return entries;
+}
+
+// Every attempt, grouped by model and effort in first-seen order: `<model> <effort> <outcome> <s|?>s, ...; ...`.
+export function formatSeats(entries: SeatEntry[]): string {
+	const groups = new Map<string, string[]>();
+	for (const e of entries) groups.set(`${e.model} ${e.effort}`, [...(groups.get(`${e.model} ${e.effort}`) ?? []), `${e.outcome} ${e.seconds ?? "?"}s`]);
+	return [...groups].map(([key, xs]) => `${key} ${xs.join(", ")}`).join("; ") || "none";
+}
+export function parseSeats(line: string): SeatEntry[] | undefined {
+	if (line.trim() === "none") return [];
+	const entries: SeatEntry[] = [];
+	for (const group of line.split(";")) {
+		const [, model, effort, attempts] = group.trim().match(/^(\S+) (\S+) (.+)$/) ?? [];
+		if (!attempts) return undefined;
+		for (const item of attempts.split(",")) {
+			const [, outcome, seconds] = item.trim().match(/^(PASS|FAIL|timeout|capacity|error|cancelled) (\d+|\?)s$/) ?? [];
+			if (!outcome) return undefined;
+			entries.push({ model, effort, outcome: outcome as Outcome, seconds: seconds === "?" ? undefined : +seconds });
+		}
+	}
+	return entries;
+}
+
+export const median = (xs: number[]) => {
+	const s = [...xs].sort((a, b) => a - b);
+	const m = Math.floor(s.length / 2);
+	return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : Number.NaN;
+};
+// Per model and effort across PRs' Seats lines, medians over attempts with a known duration; no line is unparsed.
+export function summarize(lines: (string | undefined)[]) {
+	const rows = new Map<string, { model: string; effort: string; prs: number; outcomes: Record<Outcome, number>; all: number[]; answered: number[] }>();
+	let unparsed = 0;
+	for (const line of lines) {
+		const entries = line === undefined ? undefined : parseSeats(line);
+		if (!entries) {
+			unparsed++;
+			continue;
+		}
+		for (const e of entries) {
+			const key = `${e.model} ${e.effort}`;
+			const row = rows.get(key) ?? { model: e.model, effort: e.effort, prs: 0, outcomes: { PASS: 0, FAIL: 0, timeout: 0, capacity: 0, error: 0, cancelled: 0 }, all: [], answered: [] };
+			rows.set(key, row);
+			row.outcomes[e.outcome]++;
+			if (e.seconds === undefined) continue;
+			row.all.push(e.seconds);
+			if (e.outcome === "PASS" || e.outcome === "FAIL") row.answered.push(e.seconds);
+		}
+		for (const key of new Set(entries.map((e) => `${e.model} ${e.effort}`))) rows.get(key)!.prs++;
+	}
+	return {
+		unparsed,
+		rows: [...rows.values()].map(({ all, answered, ...row }) => ({
+			...row,
+			attempts: Object.values(row.outcomes).reduce((a, b) => a + b, 0),
+			median: median(all),
+			answeredMedian: median(answered),
+		})),
+	};
+}
+
+// A precheck run a later one may start from (SKILL.md stage 4): not void, nothing red or unattributed, no step skipped
+// for a stale install, the time budget (the unit fallback's "files left to CI" aside) or earlier-red files not rerun,
+// and either full or started from exactly one such earlier run on its fork point, so every chain reaches a clean full
+// run and no outstanding failure is carried forward.
+export const neutralSkips = (r: any): boolean =>
+	(r?.skipped ?? []).every((s: string) => /files left to CI/.test(s) || !/stale install|time budget|not rerun/.test(s));
+// The latest earlier run on a tree with a step red that the last run skipped (SKILL.md stage 4): a skipped step proves
+// nothing about a failure, so only the last run rerunning it clears it. A skip names its step, then its reason.
+export function skippedRed(earlier: { start: number; red: string[] }[], skipped: string[]): { step: string; start: number } | undefined {
+	for (const run of [...earlier].reverse()) {
+		const step = run.red.find((name) => skipped.some((s) => s === name || s.startsWith(`${name} (`)));
+		if (step) return { step, start: run.start };
+	}
+}
+export const cleanStart = (r: any, runs: any[] = []): boolean => {
+	if (r?.kind !== "precheck" || r.void || (r.red ?? []).length || r.unattributed || !neutralSkips(r)) return false;
+	if (r.since === undefined) return true;
+	const from = runs.filter((x) => x?.kind === "precheck" && x.start === r.since && x.base === r.base);
+	return from.length === 1 && from[0].start < r.start && cleanStart(from[0], runs);
+};
+
+// Only a plan file can carry a wording fix closed by the orchestrator (SKILL.md rule 8); other docs can be program input.
+export const planDocIn = (plansDir: string) => (p: string) => p.startsWith(`${plansDir.replace(/\/+$/, "")}/`) && p.endsWith(".md");
+// Whether line n (1-based) of a plan lies in its "## Acceptance criteria" section, after the heading and up to the next
+// "## " heading or the end: the only lines a closure may cite as the agreed criterion (SKILL.md rule 8).
+export function acceptanceLine(lines: string[], n: number): boolean {
+	const head = lines.findIndex((l) => /^## Acceptance criteria\b/.test(l));
+	const next = lines.findIndex((l, i) => i > head && /^## /.test(l));
+	return head >= 0 && n > head + 1 && n <= (next < 0 ? lines.length : next) && !!lines[n - 1]?.trim();
+}
+// A plan's "## Acceptance criteria" section, undefined when it is missing or empty, so two missing sections never match.
+export function criteriaOf(lines: string[]): string | undefined {
+	const head = lines.findIndex((l) => /^## Acceptance criteria\b/.test(l));
+	const next = lines.findIndex((l, i) => i > head && /^## /.test(l));
+	const section = head < 0 ? "" : lines.slice(head + 1, next < 0 ? lines.length : next).join("\n").trim();
+	return section || undefined;
+}
+// The names a delta review lists callers for (SKILL.md rule 8): each hunk header's enclosing declaration and the
+// top-level declarations its changed lines add or remove, never an indented local.
+export function changedNames(diff: string): string[] {
+	const decl = /^(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|const|let|class)\s+([A-Za-z_$][\w$]*)/;
+	const names = new Set<string>();
+	for (const line of diff.split("\n")) {
+		const text = line.startsWith("@@") ? (line.match(/^@@[^@]*@@\s?(.*)$/)?.[1] ?? "") : /^[+-](?![+-]{2} )/.test(line) ? line.slice(1) : "";
+		const name = text.match(decl)?.[1];
+		if (name) names.add(name);
+	}
+	return [...names];
+}
+// A capped caller list's order (SKILL.md rule 8): non-test files before tests, a test being what the testFiles setting
+// matches, by each hit's path, else as git grep listed them. A pointer, not a claim that every live caller is in the cap.
+export const orderHits = (hits: string[], testOnly: (p: string) => boolean): string[] => {
+	const isTest = (h: string) => testOnly(h.slice(0, h.indexOf(":")));
+	return [...hits.filter((h) => !isTest(h)), ...hits.filter(isTest)];
+};
+// Why the orchestrator may not close the latest diff round's open findings without a reviewer (SKILL.md rule 8), from
+// facts gate.ts read: one seat answered FAIL and another passed; the dissenter's findings are all readable; the change
+// since the round is plan files that no non-Markdown file names (readers); one entry per finding whose criterion still
+// reads as decided, whose corrected line is an added one and whose code line is a reviewed, non-blank line of code; every
+// changed hunk cited. None means it may close.
+export function closeRefusals(a: {
+	seats: { seat: string; verdict?: string; findings?: string[]; declared?: number }[];
+	hunks: Record<string, [number, number][]>;
+	readers?: Record<string, string[]>;
+	planDoc: (p: string) => boolean;
+	entries: { finding: string; bound: boolean; criterion: boolean; corrected: [string, number]; code: [string, boolean]; why: string }[];
+}): string[] {
+	const why: string[] = [];
+	const dissent = a.seats.filter((s) => s.verdict !== "PASS");
+	if (dissent.length !== 1 || dissent[0].verdict !== "FAIL" || !a.seats.some((s) => s.verdict === "PASS"))
+		why.push("closing needs exactly one seat that answered FAIL and another that passed");
+	const d = dissent.length === 1 ? dissent[0] : undefined;
+	if (d && (!d.findings?.length || d.findings.length !== d.declared))
+		why.push(`${d.seat}'s BLOCKING findings cannot all be read (${d.findings?.length ?? "no review"} lines, count ${d.declared ?? "none"})`);
+	const open = d?.findings?.map((_, i) => `${d.seat} ${i + 1}`) ?? [];
+	const named = a.entries.map((e) => e.finding);
+	for (const f of open) if (named.filter((n) => n === f).length !== 1) why.push(`${f} needs exactly one entry`);
+	for (const n of named) if (!open.includes(n)) why.push(`${n} is not an open finding`);
+	if (!Object.keys(a.hunks).length) why.push("nothing changed since the round");
+	for (const p of Object.keys(a.hunks)) {
+		if (!a.planDoc(p)) why.push(`${p} is not a plan file; send the change to review`);
+		else if (a.readers?.[p]?.length) why.push(`${p} is read by ${a.readers[p].join(", ")}; send the change to review`);
+	}
+	// A hunk's added lines; a pure deletion adds none, so it can only go to review.
+	const within = (line: number, [s, c]: [number, number]) => line >= s && line < s + c;
+	for (const e of a.entries) {
+		if (!e.bound) why.push(`${e.finding}: its criterion is not a line of the ticket plan's "## Acceptance criteria"`);
+		if (!e.criterion) why.push(`${e.finding}: its criterion no longer reads as decided; a changed requirement goes to review`);
+		if (!(a.hunks[e.corrected[0]] ?? []).some((h) => within(e.corrected[1], h))) why.push(`${e.finding}: ${e.corrected.join(":")} is not a changed line`);
+		if (/\.md$/.test(e.code[0]) || !e.code[1]) why.push(`${e.finding}: ${e.code[0]} is not a reviewed line of code`);
+		if (!e.why.trim()) why.push(`${e.finding}: no why`);
+	}
+	for (const [p, hs] of Object.entries(a.hunks))
+		for (const h of hs) if (!a.entries.some((e) => e.corrected[0] === p && within(e.corrected[1], h))) why.push(`${p}:${h[0]} changed and no entry cites it`);
+	return why;
+}
+// SKILL.md rule 7: the latest counted diff round, when it is a delta round with a failing seat, which the next diff round
+// answers first unless the orchestrator closed it. Rule 8 limits a delta's BLOCKING findings to lines it changed, a caller it
+// broke, or a finding it left open.
+export function pendingRule7(receipts: any[]): { run: number; seats: string[] } | undefined {
+	const last = receipts.filter((r) => r.kind === "gate" && r.stage === "diff" && !r.void && !r.cancelled && r.seats.every((s: { verdict?: string }) => s.verdict)).at(-1);
+	const seats: string[] = last?.delta ? last.seats.filter((s: { verdict?: string }) => s.verdict === "FAIL").map((s: { seat: string }) => s.seat) : [];
+	if (!seats.length || receipts.some((r) => r.kind === "close" && r.run === last.run)) return undefined;
+	return { run: last.run, seats };
+}
+// The cap (SKILL.md rule 8): the last `after` counted rounds of a stage after its last orchestrator closure, when each had a failing seat.
+export const countedRounds = (receipts: any[], stage: string) =>
+	receipts.filter((r) => r.kind === "gate" && r.stage === stage && !r.void && !r.cancelled && r.seats.every((s: { verdict?: string }) => s.verdict));
+export function capRuns(receipts: any[], stage: string, after = 2): number[] | undefined {
+	const rounds = countedRounds(receipts, stage);
+	const closed = new Set(receipts.filter((r) => r.kind === "close" && r.stage === stage).map((r) => r.run));
+	const since = rounds.slice(rounds.map((r) => closed.has(r.run)).lastIndexOf(true) + 1).slice(-after);
+	return since.length === after && since.every((r) => r.seats.some((s: { verdict?: string }) => s.verdict === "FAIL")) ? since.map((r) => r.run) : undefined;
+}
+// The last failure of the stage's latest capped run of rounds, when a decision can be made on it: one author and one
+// plan decision throughout, every expected seat (rule 1) answering on the model it asked for. An uncounted attempt
+// after it keeps it, so a decision can rerun that attempt.
+export function capSource(rows: any[], stage: Stage, expected: (author: string) => string[] | undefined, after = 2) {
+	const runs = capRuns(rows, stage, after);
+	const rounds = (runs ?? []).map((run) => rows.find((r) => r.kind === "gate" && r.stage === stage && r.run === run));
+	const [first, last] = [rounds[0], rounds.at(-1)];
+	if (!first || !last) return undefined;
+	if (rounds.some((r) => r.author !== last.author || r.decision !== last.decision)) return undefined;
+	if (rows.slice(rows.indexOf(first), rows.indexOf(last)).some((r) => r.kind === "decision")) return undefined;
+	const plan = rows.filter((r) => r.kind === "decision").at(-1);
+	if (stage === "diff" ? !plan || plan.start !== last.decision : plan?.run === last.run) return undefined;
+	const seats = expected(last.author);
+	if (!seats) return undefined;
+	for (const round of rounds) {
+		if (round.seats.length !== seats.length || !seats.every((name) => round.seats.some((s: any) => s.seat === name))) return undefined;
+		if (round.seats.some((s: any) => !["PASS", "FAIL"].includes(s.verdict) || !s.attempts?.at(-1)?.requested ||
+			unexplained(s.attempts.at(-1)) || (stage === "plan" && !s.card))) return undefined;
+	}
+	return last;
+}
+// The test files a CI job log names as failing (vitest's " FAIL  [project] <path>" lines), once each.
+export const failingFiles = (log: string): string[] => [
+	...new Set(
+		[...log.replace(/\x1b\[[0-9;]*m/g, "").matchAll(/ FAIL\s+(?:\S+\s+)?((?:[\w.@()[\]-]+\/)+[\w.@()[\]-]+\.(?:test|spec)\.[cm]?[jt]sx?)/g)].map((m) => m[1]),
+	),
+];
+// Precheck's slice order (SKILL.md stage 4), each group in the plan's order: 1 files red earlier on this fork point, 2 the
+// change's, 3 files at least two failed CI runs named (most first), 4 the files precheck.tests.first matches, 5 the rest,
+// and 6 last, files another worktree's precheck saw fail lately, which outranks 1 unless the file is in the change. A plan
+// that does not fit keeps groups 1-4 only and leaves the rest to CI.
+export function riskOrder(
+	files: string[],
+	o: { earlier: string[]; changed: Set<string>; fails: Map<string, number>; last: Set<string>; fits: boolean; first?: (f: string) => boolean },
+): string[] {
+	const earlier = new Set(o.earlier);
+	const runs = (f: string) => o.fails.get(f) ?? 0;
+	const group = (f: string) => {
+		if (o.last.has(f) && !o.changed.has(f)) return 6;
+		if (earlier.has(f)) return 1;
+		if (o.changed.has(f)) return 2;
+		if (runs(f) >= 2) return 3;
+		return o.first?.(f) ? 4 : 5;
+	};
+	return [...new Set([...o.earlier, ...files])]
+		.filter((f) => o.fits || group(f) <= 4)
+		.sort((a, b) => group(a) - group(b) || (group(a) === 3 ? runs(b) - runs(a) : 0));
+}
