@@ -23,7 +23,6 @@ const FAIL = "BLOCKING: greet() drops the name it is given, a.ts:1\nCould not ve
 
 const reviewer = (name: string) => ({ family: name, runner: "command", model: name, effort: "high", minutes: 1, command: ["sh", "-c", 'cat "$FAKE/{model}"'] });
 const settings = {
-	remote: "",
 	simplify: null,
 	plan: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
 	diff: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
@@ -37,10 +36,13 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	writeFileSync(join(repo, "a.ts"), "export const greet = () => `hello`;\n");
 	expect(sh("git init -q -b main && git add -A && git -c user.name=t -c user.email=t@t commit -q -m base && git checkout -q -b ABC-1-demo").code).toBe(0);
 
-	// The settings come from the fork point: the working copy cannot lower its own bar.
-	writeFileSync(join(repo, "shepherd.config.json"), JSON.stringify({ ...settings, plan: { ...settings.plan, bar: 10 } }));
+	// The settings come from the fork point: the working copy cannot lower its own bar, or name another base branch.
+	sh("git branch lax main");
+	writeFileSync(join(repo, "shepherd.config.json"), JSON.stringify({ ...settings, base: "lax", plan: { ...settings.plan, bar: 10 } }));
 	const roster = gate("roster --stale-ok");
 	expect(roster.out).toContain("plan bar 38/40");
+	expect(roster.out).toContain("base main;");
+	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "repo-worktrees/ABC-2-next"), create: `git worktree add -b ABC-2-next ${join(root, "repo-worktrees/ABC-2-next")} main` });
 	expect(roster.out).toMatch(/plan\s+a\s+command\s+a high, 1m/);
 	expect(roster.out).toContain("decision: command:sh after 2/2 failed rounds");
 	sh("git checkout -q shepherd.config.json");
@@ -72,12 +74,12 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(capped.out).toContain("diff runs 1 and 2 failed");
 
 	// The decider is the settings' command: the template, the evidence, its pick.
-	const template = JSON.parse(gate("decide diff").out);
+	const template = JSON.parse(gate("decide diff --stale-ok").out);
 	expect(Object.keys(template.findings)).toEqual(["a 1"]);
 	template.previous = "Added the parameter";
 	Object.assign(template.findings["a 1"], { kind: "repair", evidence: "greet('x') returns hello", next: "Interpolate the name and check greet('x')" });
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
-	expect(gate("decide diff .shepherd/tmp/cap.json").out).toContain("Cap decision: diff after run 2, command:sh (model), review: the repair was checked on the failing input");
+	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 2, command:sh (model), review: the repair was checked on the failing input");
 
 	// The round the decision buys, on the repair.
 	writeFileSync(join(repo, "a.ts"), "export const greet = (name: string) => `hello ${name}`;\n");
@@ -94,5 +96,21 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(record.out).toContain("Rounds: plan 1, diff 3");
 	expect(record.out).toContain("Approved: diff run 3");
 	expect(record.code).toBe(0);
+
+	// The committed head is approved while it is close to its base, and refused once the base has moved past the limit.
+	sh("git -c user.name=t -c user.email=t@t commit -q -m change");
+	expect(gate("record --head HEAD").out).toContain("Approved: diff run 3");
+	sh('git update-ref refs/heads/main $(git -c user.name=t -c user.email=t@t commit-tree "main^{tree}" -p main -m later)');
+	mkdirSync(join(root, "home"), { recursive: true });
+	writeFileSync(join(root, "home/config.json"), JSON.stringify({ merge: { maxBehind: 0 } }));
+	const behind = gate("record --head HEAD");
+	expect(behind.out).toContain("is 1 commits behind main, over merge.maxBehind (0)");
+	expect(behind.code).toBe(1);
+	writeFileSync(join(root, "home/config.json"), "{}");
+
+	// A round the owner lets run without a seat says so in the record.
+	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive b").code).toBe(0);
+	expect(gate("record").out).toMatch(/Reviewers: .*diff run 4 a \(requested\) high \(waived: b\)/);
+	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive gemini").out).toContain("--waive names a seat this round would seat: a, b");
 	expect(readFileSync(join(root, "home/history.jsonl"), "utf8").split("\n").filter(Boolean).length).toBeGreaterThan(5);
 }, 120_000);

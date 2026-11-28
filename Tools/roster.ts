@@ -46,7 +46,7 @@ export type Settings = {
 	};
 	testFiles: string[];
 	generated: { paths: string[]; step: string }[];
-	merge: { command: string };
+	merge: { command: string; maxBehind: number | null };
 };
 export type Listing = { id: string; efforts?: string[] }[];
 export type Outcome = "PASS" | "FAIL" | "timeout" | "capacity" | "error" | "cancelled";
@@ -101,6 +101,9 @@ export function loadSettings(...layers: unknown[]): Settings {
 		authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
 	});
 	if (!isObject(s.authors) || !Object.keys(s.authors).length || !Object.values(s.authors).every(named)) fail("authors", "must map each author name to its model family");
+	// Families compare exactly, so one written two ways ("Anthropic", "anthropic") would let a family review its own work.
+	const families = [...Object.values<string>(s.authors), ...(["plan", "diff"] as const).flatMap((stage) => Object.values<any>(s[stage]?.seats ?? {}).map((seat) => seat?.family).filter(named))];
+	for (const family of families) if (family !== family.toLowerCase().trim()) fail("family", `"${family}" must be lower case with no spaces around it`);
 	for (const stage of ["plan", "diff"] as const) {
 		const bar: Record<string, Field> = stage === "plan" ? { bar: [(v) => Number.isInteger(v) && v >= 0 && v <= 40, "a whole number from 0 to 40"] } : {};
 		check(s[stage], stage, { count, "order?": texts, seats: [isObject, "an object of seats"], ...bar });
@@ -147,7 +150,7 @@ export function loadSettings(...layers: unknown[]): Settings {
 		check(g, `generated[${i}]`, { paths: texts, step: text });
 		if (!s.precheck.steps.some((x: any) => x.name === g.step)) fail(`generated[${i}].step`, "must name a precheck step, whose command proves the generated files");
 	});
-	check(s.merge, "merge", { command: text });
+	check(s.merge, "merge", { command: text, maxBehind: [(v) => v === null || (Number.isInteger(v) && v >= 0), "a whole number of commits, or null for no limit"] });
 	return s as Settings;
 }
 

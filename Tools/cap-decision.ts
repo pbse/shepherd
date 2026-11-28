@@ -1,9 +1,7 @@
 // The decision after failed review rounds (SKILL.md rule 8): which actions the evidence allows, and the decider's pick
 // among them. The decider is a decision service (TypeSafe or OpenAI Decisions) or a command; "owner" never reaches here.
 import { spawnSync } from "node:child_process";
-import { createReadStream, existsSync } from "node:fs";
-import { createInterface } from "node:readline";
-import { parseEnv } from "node:util";
+import { readKey } from "./config.ts";
 import type { Stage } from "./roster.ts";
 
 const actions = {
@@ -52,21 +50,7 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 }
 
 // The service's key: from the environment, else from an env-format file (the main checkout's .env unless decision.keyFile names one).
-export async function decisionKey(model: string, envFile: string) {
-	const name = model.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY";
-	if (process.env[name]?.trim()) return process.env[name]?.trim();
-	if (!existsSync(envFile)) return undefined;
-	const input = createReadStream(envFile);
-	const lines = createInterface({ input, crlfDelay: Infinity });
-	try {
-		for await (const line of lines) {
-			if (new RegExp(`^(?:export\\s+)?${name}\\s*=`).test(line.trimStart())) return parseEnv(line)[name]?.trim();
-		}
-	} finally {
-		lines.close();
-		input.destroy();
-	}
-}
+export const decisionKey = (model: string, envFile: string) => readKey(model.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY", envFile);
 
 // One order's reading of a choice answer: the distribution over exactly the offered options, its unique winner, its margin.
 type Reading = { probabilities: Record<string, number>; winner: string; margin: number };

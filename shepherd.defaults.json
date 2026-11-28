@@ -114,6 +114,7 @@
 	],
 	"generated": [],
 	"merge": {
-		"command": "gh pr merge {pr} --squash --delete-branch --match-head-commit {sha}"
+		"command": "gh pr merge {pr} --squash --match-head-commit {sha}",
+		"maxBehind": 10
 	}
 }

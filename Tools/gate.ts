@@ -9,6 +9,7 @@
 //   gate.ts handoff --issue <issue.json> --next "<text>" [--pr <url> --head <sha>]
 //   gate.ts cap-report
 //   gate.ts settings                                    the settings in force, as JSON
+//   gate.ts workspace <name>                            the worktree's path, branch and its create and remove commands
 // Who reviews, who may author, who decides and when, the plan bar, the base branch and the paths all come from the
 // settings (config.ts; README, Configuration).
 // A round (run it in the background) exits 0 when every seat answered, 1 when a seat failed, 2 when void or refused;
@@ -20,7 +21,7 @@ import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { capOptions, chooseAtCap, chooseByCommand, decisionKey, type CapPacket } from "./cap-decision.ts";
-import { HOME, loadConfig, SKILL_DIR } from "./config.ts";
+import { HOME, ignoreTmp, loadConfig, SKILL_DIR } from "./config.ts";
 import {
 	AXES,
 	agyListing,
@@ -97,12 +98,7 @@ const forkPoint = (ref = "HEAD") => git(["merge-base", BASE, ref]);
 // The main checkout, which names the repository in the user-level history.
 const COMMON = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 const REPO = dirname(COMMON);
-// Working files (manifests, logs) stay out of every tree a round fingerprints: the settings' tmpDir is ignored locally.
-if (spawnSync("git", ["check-ignore", "-q", join(cfg.tmpDir, "x")]).status !== 0) {
-	const info = join(COMMON, "info");
-	mkdirSync(info, { recursive: true });
-	appendFileSync(join(info, "exclude"), `\n${cfg.tmpDir.replace(/\/+$/, "")}/\n`);
-}
+ignoreTmp(cfg.tmpDir);
 const dir = join(git(["rev-parse", "--absolute-git-dir"]), "shepherd");
 mkdirSync(dir, { recursive: true });
 const receipts = join(dir, "receipts.jsonl");
@@ -241,9 +237,10 @@ const expectedFor = (stage: Stage, author: string): string[] => {
 	const expected = expectedSeats(cfg, stage, author);
 	return Array.isArray(expected) ? expected : refuse(expected.error);
 };
+const waivedIn = (args: string[]) => args.flatMap((a, i) => (a === "--waive" ? [args[i + 1] ?? ""] : []));
 function seatsFor(stage: Stage, author: string, args: string[]): string[] {
 	const expected = expectedFor(stage, author);
-	const waived = args.flatMap((a, i) => (a === "--waive" ? [args[i + 1] ?? ""] : []));
+	const waived = waivedIn(args);
 	for (const name of waived) if (!expected.includes(name)) refuse(`--waive names a seat this round would seat: ${expected.join(", ")}`);
 	const seated = expected.filter((name) => !waived.includes(name));
 	return seated.length ? seated : refuse("a round needs at least one reviewer");
@@ -530,7 +527,7 @@ function capReport(c: any, rows: any[]) {
 	else if (next?.kind === "gate" && next.moreRounds) outcome = `owner authorized the next review; ${attempt(next)}`;
 	return `${capLine(c)}; ${c.end - c.start} ms; ${outcome}`;
 }
-async function decide(stage: string, file: string) {
+async function decide(stage: string, file: string | undefined, args: string[]) {
 	const start = Date.now();
 	if (stage !== "plan" && stage !== "diff") refuse("usage: gate.ts decide <plan|diff> [evidence.json]");
 	const rows = read();
@@ -582,7 +579,7 @@ async function decide(stage: string, file: string) {
 	try { packet = JSON.parse(readFileSync(file, "utf8")); } catch { return refuse("the decision packet must be a JSON object"); }
 	let options: ReturnType<typeof capOptions>;
 	try { options = capOptions(packet, findings, promise.text, stage, last.seats.some((s: any) => s.unverified) || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run)); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
-	const skill = skillIdentity([]);
+	const skill = skillIdentity(args);
 	const previousDecision = rows.filter((r) => r.kind === "cap" && r.stage === stage && r.planDecision === last.decision).at(-1);
 	const counted = capRuns(rows, stage)!;
 	const rounds = rows.filter((r) => r.kind === "gate" && r.stage === stage && counted.includes(r.run)).map((r) => ({
@@ -708,7 +705,7 @@ async function round(stage: string, file: string, args: string[]) {
 	writeFileSync(promptFile, prompt);
 	const start = Date.now();
 	const receipt = (fields: object) => {
-		const row = { kind: "gate", stage, run, author, base, tree, start, end: Date.now(), skill, ponytail, moreRounds, capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
+		const row = { kind: "gate", stage, run, author, base, tree, start, end: Date.now(), skill, ponytail, moreRounds, waived: waivedIn(args), capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
 		appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 		keep(row);
 	};
@@ -859,7 +856,7 @@ function proceed(args: string[]) {
 	const round = planRounds(read()).at(-1);
 	if (!round) refuse("no plan round to decide on");
 	if (fingerprint() !== round.tree) refuse(`the worktree changed after plan run ${round.run}; send the change to the seats as a delta (SKILL.md rule 8)`);
-	const cap = args.includes("--cap-decision") && authorizedCap("plan", args, round.tree, forkPoint(), true, skillIdentity([]).ran);
+	const cap = args.includes("--cap-decision") && authorizedCap("plan", args, round.tree, forkPoint(), true, skillIdentity(args).ran);
 	if (cap && round.run !== cap.run) refuse(`plan run ${round.run} followed the decided run ${cap.run}; ask the owner`);
 	for (const s of round.seats) {
 		console.log(`${s.seat.padEnd(8)} ${s.card ? `${s.card.total}/40, ${s.card.blocking} blocking` : "no scorecard"} ${s.attempts?.at(-1)?.review ?? ""}`);
@@ -905,7 +902,7 @@ function split(from: string) {
 				.split("\n")
 				.filter(Boolean)
 				.map((l) => JSON.parse(l))
-				.filter((r) => r.worktree === from)
+				.filter((r) => r.worktree === from && (r.repo ?? REPO) === REPO)
 		: [];
 	const source = planRounds(rows).at(-1);
 	const decided = rows.filter((r) => r.kind === "decision").at(-1);
@@ -1032,14 +1029,16 @@ const closedLines = (c: any) =>
 
 function record(args: string[]) {
 	const head = flag(args, "--head");
-	if (cfg.remote) git(["fetch", "-q", cfg.remote, cfg.base, ...(head ? [head] : [])], { timeout: 120_000 });
+	// A base branch kept locally (no such remote) has nothing to fetch.
+	if (BASE !== cfg.base) git(["fetch", "-q", cfg.remote, cfg.base, ...(head ? [head] : [])], { timeout: 120_000 });
 	const all = read();
 	// A round counts once every seat answered on a still tree; anything else is an attempt.
 	const rounds = all.filter((r) => r.kind === "gate" && !r.void && r.seats.every((s: { verdict?: string }) => s.verdict));
 	const latest = (stage: string) => rounds.filter((r) => r.stage === stage).at(-1);
 	const models = (stage: string) => {
 		const r = latest(stage);
-		return r ? `run ${r.run} ${r.seats.map(reviewerName).join(", ")}` : "-";
+		// A round the owner let run without a seat says so beside its reviewers.
+		return r ? `run ${r.run} ${r.seats.map(reviewerName).join(", ")}${r.waived?.length ? ` (waived: ${r.waived.join(", ")})` : ""}` : "-";
 	};
 	const skill = all.filter((r) => r.kind === "gate" && r.skill).at(-1)?.skill;
 	const stale = all.filter((r) => r.kind === "gate" && r.skill?.stale).length;
@@ -1116,6 +1115,10 @@ function record(args: string[]) {
 	}
 	const candidate = head ? git(["rev-parse", `${head}^{tree}`]) : git(["write-tree"]);
 	const fork = forkPoint(head ?? "HEAD");
+	// A head far behind its base was tested on code the base no longer has (settings: merge.maxBehind).
+	const behind = head && cfg.merge.maxBehind !== null ? +git(["rev-list", "--count", `${fork}..${BASE}`]) : 0;
+	if (behind > (cfg.merge.maxBehind ?? 0))
+		no(`${head?.slice(0, 10)} is ${behind} commits behind ${BASE}, over merge.maxBehind (${cfg.merge.maxBehind}); bring the branch up to date, let CI run on it, then run record again`);
 	if (binding) {
 		// The plan the earlier PR merged still holds its criteria.
 		const criteria = (at: string) => {
@@ -1243,7 +1246,7 @@ function handoff(args: string[]) {
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === "record") record(rest);
-else if (command === "decide") await decide(rest[0], rest[1]);
+else if (command === "decide") await decide(rest[0], rest[1]?.startsWith("--") ? undefined : rest[1], rest);
 else if (command === "cap-report") {
 	const file = join(HOME, "history.jsonl");
 	const rows = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
@@ -1251,7 +1254,13 @@ else if (command === "cap-report") {
 	for (const c of caps) console.log(`${c.worktree} ${capReport(c, rows)}`);
 	console.log(`${caps.length} cap decisions, ${caps.filter((c) => c.action === "owner").length} referred to the owner`);
 }
-else if (command === "settings") console.log(JSON.stringify({ files: loaded.files, baseRef: BASE, main: REPO, home: HOME, ...cfg }, null, "\t"));
+else if (command === "workspace") {
+	// The settings' worktree commands for one name: the branch carries the name, the path sits beside the main checkout.
+	const name = rest[0] && /^[\w.-]+$/.test(rest[0]) ? rest[0] : refuse("usage: gate.ts workspace <name>, a name of letters, digits, dots, dashes and underscores");
+	const values: Record<string, string> = { name, branch: name, path: join(dirname(REPO), `${basename(REPO)}-worktrees`, name), baseRef: BASE, main: REPO };
+	const fill = (command: string) => command.replace(/\{(name|branch|path|baseRef|main)\}/g, (_, key) => values[key]);
+	console.log(JSON.stringify({ ...values, create: fill(cfg.workspace.create), remove: fill(cfg.workspace.remove) }, null, "\t"));
+} else if (command === "settings") console.log(JSON.stringify({ files: loaded.files, baseRef: BASE, main: REPO, home: HOME, ...cfg }, null, "\t"));
 else if (command === "proceed") proceed(rest);
 else if (command === "close") close(rest);
 else if (command === "roster") rosterCommand(rest);

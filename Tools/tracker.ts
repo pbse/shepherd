@@ -6,10 +6,11 @@
 //   bun <skill>/Tools/tracker.ts state <ID> <started|review|done>
 //   bun <skill>/Tools/tracker.ts assign <ID>                 to the signed-in user
 //   bun <skill>/Tools/tracker.ts create <title> <body-file> [--label <name>] [--team <key>]
-// Linear reads LINEAR_API_KEY from the environment (Bun loads the working directory's .env); GitHub Issues uses gh.
+// Linear reads LINEAR_API_KEY from the environment, else from the main checkout's .env; GitHub Issues uses gh.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { loadConfig } from "./config.ts";
+import { join } from "node:path";
+import { loadConfig, mainCheckout, readKey } from "./config.ts";
 
 function die(why: string): never {
 	console.error(`tracker: ${why}`);
@@ -25,8 +26,8 @@ const body = (file: string | undefined) => (file && existsSync(file) ? readFileS
 const stateName = (key: string) => tracker.states[key as keyof typeof tracker.states] ?? die("the state is started, review or done");
 
 async function linear(query: string, variables: object = {}) {
-	const key = process.env.LINEAR_API_KEY;
-	if (!key) die("LINEAR_API_KEY is not set");
+	const key = await readKey("LINEAR_API_KEY", join(mainCheckout(), ".env"));
+	if (!key) die("LINEAR_API_KEY is not set in the environment or the main checkout's .env");
 	const reply = await fetch("https://api.linear.app/graphql", {
 		method: "POST",
 		headers: { Authorization: key, "Content-Type": "application/json" },
@@ -38,10 +39,19 @@ async function linear(query: string, variables: object = {}) {
 	return json.data;
 }
 const ISSUE = `id identifier title description url state { name } assignee { name } labels { nodes { name } } team { id states { nodes { id name } } }
-	comments(first: 100) { nodes { body createdAt user { name } } }
+	comments(first: 100) { nodes { body createdAt user { name } } pageInfo { hasNextPage endCursor } }
 	relations { nodes { type relatedIssue { identifier title state { name } } } }
 	inverseRelations { nodes { type issue { identifier title state { name } } } }`;
-const linearIssue = async (id: string) => (await linear(`query($id: String!) { issue(id: $id) { ${ISSUE} } }`, { id })).issue ?? die(`no issue ${id}`);
+// The whole thread: a long ticket's newest comments are the ones that settle its scope, so every page is read.
+async function linearIssue(id: string) {
+	const issue = (await linear(`query($id: String!) { issue(id: $id) { ${ISSUE} } }`, { id })).issue ?? die(`no issue ${id}`);
+	for (let page = issue.comments.pageInfo; page.hasNextPage; ) {
+		const more = (await linear("query($id: String!, $after: String) { issue(id: $id) { comments(first: 100, after: $after) { nodes { body createdAt user { name } } pageInfo { hasNextPage endCursor } } } }", { id, after: page.endCursor })).issue.comments;
+		issue.comments.nodes.push(...more.nodes);
+		page = more.pageInfo;
+	}
+	return issue;
+}
 
 const gh = (...args: string[]) => {
 	const r = spawnSync("gh", args, { encoding: "utf8" });

@@ -9,7 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
-import { HOME, loadConfig } from "./config.ts";
+import { HOME, ignoreTmp, loadConfig } from "./config.ts";
 import { cleanStart, failingFiles, matcher, riskOrder } from "./roster.ts";
 
 const GRACE_MS = 5_000;
@@ -28,8 +28,6 @@ function git(...args: string[]): string {
 // Bun would load .env into this process, and the steps would see values CI never sets.
 if (!process.execArgv.includes("--no-env-file")) refuse("run it as `bun --no-env-file .../precheck.ts`, as CI loads no .env");
 process.chdir(git("rev-parse", "--show-toplevel"));
-const dirty = () => git("status", "--porcelain").split("\n").filter((line) => line && line[1] !== " ").join("\n");
-if (dirty()) refuse(`stage or remove these first, so the result is the reviewed tree's:\n${dirty()}`);
 const loaded = (() => {
 	try {
 		return loadConfig();
@@ -37,6 +35,9 @@ const loaded = (() => {
 		return refuse(error instanceof Error ? error.message : String(error));
 	}
 })();
+ignoreTmp(loaded.config.tmpDir);
+const dirty = () => git("status", "--porcelain").split("\n").filter((line) => line && line[1] !== " ").join("\n");
+if (dirty()) refuse(`stage or remove these first, so the result is the reviewed tree's:\n${dirty()}`);
 const { precheck: settings } = loaded.config;
 const tests = settings.tests;
 const BUDGET_MS = settings.budgetMinutes * 60_000;
