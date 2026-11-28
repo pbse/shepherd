@@ -1,8 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
 import { capOptions, chooseAtCap } from "./cap-decision";
+import { policyOf } from "./config";
 import {
 	capSource,
+	checksVerdict,
+	countCheck,
 	countedRounds,
 	agyListing,
 	agyTries,
@@ -112,6 +115,17 @@ describe("settings", () => {
 		expect(() => loadSettings(defaults, { plan: { seats: { local: { runner: "command", model: "x", effort: "high", minutes: 5, command: ["review"] } } } })).toThrow(/plan\.seats\.local\.family: missing/);
 		expect(() => loadSettings(defaults, { generated: [{ paths: ["a.json"], step: "gen" }] })).toThrow(/must name a precheck step/);
 		expect(() => loadSettings(defaults, { bas: "trunk" })).toThrow(/\(top\)\.bas: unknown key/);
+	});
+	it("names the review policy by one hash and lists what differs from the defaults", () => {
+		const base = loadSettings(defaults);
+		expect(policyOf(base, base)).toEqual({ hash: expect.stringMatching(/^[0-9a-f]{10}$/), changed: [] });
+		const weaker = loadSettings(defaults, { plan: { bar: 30, seats: { gemini: null } }, decision: { by: "owner" }, merge: { maxBehind: null } });
+		expect(policyOf(weaker, base).hash).not.toBe(policyOf(base, base).hash);
+		expect(policyOf(weaker, base).changed.sort()).toEqual(["decision.by", "merge.maxBehind", "plan.bar", "plan.order", "plan.seats.gemini"]);
+		// What does not change a review does not change the policy: the merge command, the tracker, the paths.
+		expect(policyOf(loadSettings(defaults, { tracker: { kind: "github" }, plansDir: "plans", merge: { command: "queue {pr}" } }), base)).toEqual(policyOf(base, base));
+		// A family written two ways could review its own work, so it is refused.
+		expect(() => loadSettings(defaults, { authors: { claude: "Anthropic" } })).toThrow(/lower case/);
 	});
 	it("seats the first reviewers outside the author's family, as many as the stage asks for", () => {
 		const s = loadSettings(defaults);
@@ -544,7 +558,9 @@ describe("the round cap", () => {
 		}));
 		const rows = [plan, ...failed];
 		expect(capSource(rows, "diff", expected)?.run).toBe(2);
-		expect(capSource([...rows, { ...failed[1], run: 3, void: true }], "diff", expected)?.run).toBe(2);
+		// A round that did not complete but already showed a FAIL is a failed round, and only the owner decides after it.
+		expect(capRuns([...rows, { ...failed[1], run: 3, void: true }], "diff")).toEqual([2, 3]);
+		expect(capSource([...rows, { ...failed[1], run: 3, void: true }], "diff", expected)).toBeUndefined();
 		expect(capSource([...rows, { ...failed[1], run: 3, seats: [failed[1]!.seats[0], { ...failed[1]!.seats[1], verdict: undefined }] }], "diff", expected)?.run).toBe(2);
 		expect(countedRounds([...rows, { ...failed[1], run: 3, void: true }], "diff").map((r) => r.run)).toEqual([1, 2]);
 		expect(capSource([...rows, { ...plan, start: 6 }], "diff", expected)).toBeUndefined();
@@ -561,6 +577,26 @@ describe("the round cap", () => {
 		expect(() => loadSettings(defaults, { decision: { by: "typo" } })).toThrow(/decision\.by/);
 		expect(loadSettings(defaults, { decision: { after: { plan: 3, diff: 2 }, stages: ["diff"] } }).decision.after).toEqual({ plan: 3, diff: 2 });
 		expect(() => loadSettings(defaults, { decision: { after: 6 } })).toThrow(/decision\.ceiling/);
+	});
+	it("counts a round stopped at its first FAIL, so stopping it buys no fresh try", () => {
+		const stopped = { kind: "gate", stage: "diff", run: 2, cancelled: true, seats: [{ seat: "codex", attempts: [{ verdict: "FAIL" }] }, { seat: "gemini", attempts: [{ outcome: "cancelled" }] }] };
+		expect(capRuns([round(1, "PASS", "FAIL"), stopped], "diff")).toEqual([1, 2]);
+		// A round stopped before any verdict, or whose only answer was refused for its form, says nothing either way.
+		const silent = { ...stopped, seats: [{ seat: "codex", attempts: [{ verdict: "FAIL", why: "answer: 2 BLOCKING count lines, need one" }] }] };
+		expect(capRuns([round(1, "PASS", "FAIL"), silent], "diff")).toBeUndefined();
+	});
+	it("refuses a diff answer whose count, findings and verdict disagree, and reads a pull request's checks", () => {
+		expect(countCheck("Could not verify: none\nBLOCKING: 0\nVERDICT: PASS", "PASS")).toBeUndefined();
+		expect(countCheck("BLOCKING: the id is dropped, a.ts:1\nBLOCKING: 1\nVERDICT: FAIL", "FAIL")).toBeUndefined();
+		expect(countCheck("BLOCKING: the id is dropped, a.ts:1\nBLOCKING: 1\nVERDICT: PASS", "PASS")).toBe("VERDICT: PASS with BLOCKING: 1");
+		expect(countCheck("BLOCKING: the id is dropped, a.ts:1\nBLOCKING: 0\nVERDICT: PASS", "PASS")).toBe("BLOCKING: 0 with 1 BLOCKING findings");
+		expect(countCheck("VERDICT: PASS", "PASS")).toBe("0 BLOCKING count lines, need one");
+		const check = (name: string, bucket: string) => ({ name, bucket });
+		expect(checksVerdict([check("test", "pass"), check("docs", "skipping")])).toBeUndefined();
+		expect(checksVerdict([])).toBeUndefined();
+		expect(checksVerdict([check("test", "pass"), check("lint", "fail"), check("build", "pending")])).toBe("failed: lint");
+		expect(checksVerdict([check("test", "pass"), check("build", "pending")])).toBe("still running: build");
+		expect(checksVerdict([check("deploy", "cancel")])).toBe("failed: deploy");
 	});
 	it("caps after as many failed rounds in a row as the settings say", () => {
 		const rows: any[] = [round(1, "FAIL", "PASS"), round(2, "FAIL", "FAIL"), round(3, "PASS", "FAIL")];

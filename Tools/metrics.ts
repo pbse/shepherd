@@ -4,13 +4,15 @@
 // Read-only `gh` calls. Defaults: the 30 days up to today, the signed-in gh user. A PR's first CI run is attempt 1 of
 // its first `CI` run created after the PR opened (a rerun overwrites a run's conclusion, so attempt 1 is read).
 
-import { $ } from "bun";
+import { spawnSync } from "node:child_process";
 import { loadConfig } from "./config.ts";
 import { median, summarize } from "./roster.ts";
 
-process.chdir((await $`git rev-parse --show-toplevel`.text()).trim());
+const sh = (cmd: string, args: string[]) => spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+process.chdir(sh("git", ["rev-parse", "--show-toplevel"]).stdout.trim());
 const { precheck } = loadConfig().config;
-const REPO = (await $`gh repo view --json nameWithOwner -q .nameWithOwner`.text()).trim();
+const REPO = sh("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]).stdout.trim();
+if (!REPO) throw new Error("gh could not name this repository; run it inside one, signed in");
 const DAY = 86_400_000;
 // The CI workflow and its test jobs (settings: precheck.tests.history), and the CI steps precheck also runs: a precheck
 // step covers the CI step of the same name.
@@ -19,22 +21,22 @@ const TEST_JOB = new RegExp(precheck.tests?.history?.job ?? "^test\\b");
 const covers = (step: string) => precheck.steps.some((s) => step === s.name || step.endsWith(` :: ${s.name}`));
 
 const arg = (name: string) => {
-	const i = Bun.argv.indexOf(`--${name}`);
-	return i > 0 ? Bun.argv[i + 1] : undefined;
+	const i = process.argv.indexOf(`--${name}`);
+	return i > 0 ? process.argv[i + 1] : undefined;
 };
 const until = arg("until") ?? new Date().toISOString().slice(0, 10);
 // 30 days counting both ends, as `merged:since..until` does.
 const since = arg("since") ?? new Date(Date.parse(until) - 29 * DAY).toISOString().slice(0, 10);
-const author = arg("author") ?? (await $`gh api user -q .login`.text()).trim();
+const author = arg("author") ?? sh("gh", ["api", "user", "-q", ".login"]).stdout.trim();
 // ~850 calls per 30-day window; GitHub answers an occasional 502 (seen on the first full run), so 5xx gets 2 retries.
 async function ghText(args: string[], tries = 3): Promise<string> {
-	const r = await $`gh api ${args}`.quiet().nothrow();
-	if (r.exitCode === 0) return r.text();
-	if (tries > 1 && /HTTP 5\d\d/.test(r.stderr.toString())) {
-		await Bun.sleep(3000);
+	const r = sh("gh", ["api", ...args]);
+	if (r.status === 0) return r.stdout;
+	if (tries > 1 && /HTTP 5\d\d/.test(r.stderr)) {
+		await new Promise((done) => setTimeout(done, 3000));
 		return ghText(args, tries - 1);
 	}
-	throw new Error(`gh api ${args.join(" ")}: ${r.stderr.toString().trim()}`);
+	throw new Error(`gh api ${args.join(" ")}: ${r.stderr.trim()}`);
 }
 const gh = async (args: string[]) => JSON.parse(await ghText(args));
 // Every page, as one JSON value per line; a total that does not match stops the report rather than use partial data.

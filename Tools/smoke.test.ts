@@ -15,7 +15,9 @@ const sh = (command: string) => {
 	const r = spawnSync("sh", ["-c", command], { cwd: repo, env, encoding: "utf8" });
 	return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
-const gate = (args: string) => sh(`bun --no-env-file ${join(tools, "gate.ts")} ${args}`);
+// Through the launcher, so `SHEPHERD_RUNTIME=node bun test` runs the same flow on Node.
+const shepherd = join(tools, "../bin/shepherd");
+const gate = (args: string) => sh(`${shepherd} gate ${args}`);
 const seat = (name: string, review: string) => writeFileSync(join(fake, name), review);
 const PASS = "Could not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
 const PLAN_PASS = "Could not verify: none\nSCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 9, Proof of outcome 9\nBLOCKING: 0\nVERDICT: PASS\n";
@@ -60,6 +62,11 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(plan.code).toBe(0);
 	sh("git add -A");
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok").out).toContain("no decision");
+	// Settings changed after a round do not apply to it: lowering the bar now is refused until the round is run again.
+	mkdirSync(join(root, "home"), { recursive: true });
+	writeFileSync(join(root, "home/config.json"), JSON.stringify({ plan: { bar: 10 } }));
+	expect(gate("proceed").out).toContain("the settings changed since plan run 1");
+	writeFileSync(join(root, "home/config.json"), "{}");
 	expect(gate("proceed").out).toContain("Plan: pass run 1 (a 38/40, b 38/40)");
 
 	// Two failed diff rounds, then the next round needs a decision.
@@ -91,9 +98,11 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 
 	// No approval without precheck on this tree; then approved.
 	expect(gate("record").out).toContain("precheck never ran");
-	expect(sh(`bun --no-env-file ${join(tools, "precheck.ts")}`).code).toBe(0);
+	expect(sh(`${shepherd} precheck`).code).toBe(0);
 	const record = gate("record");
 	expect(record.out).toContain("Rounds: plan 1, diff 3");
+	// The pull request shows the policy the rounds ran under and how it differs from the shipped defaults.
+	expect(record.out).toMatch(/Policy: [0-9a-f]{10}; plan 2 reviewers at 38\/40, diff 2; decider command:sh .*changed from defaults: .*simplify/);
 	expect(record.out).toContain("Approved: diff run 3");
 	expect(record.code).toBe(0);
 
@@ -101,7 +110,6 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	sh("git -c user.name=t -c user.email=t@t commit -q -m change");
 	expect(gate("record --head HEAD").out).toContain("Approved: diff run 3");
 	sh('git update-ref refs/heads/main $(git -c user.name=t -c user.email=t@t commit-tree "main^{tree}" -p main -m later)');
-	mkdirSync(join(root, "home"), { recursive: true });
 	writeFileSync(join(root, "home/config.json"), JSON.stringify({ merge: { maxBehind: 0 } }));
 	const behind = gate("record --head HEAD");
 	expect(behind.out).toContain("is 1 commits behind main, over merge.maxBehind (0)");
@@ -110,7 +118,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 
 	// A round the owner lets run without a seat says so in the record.
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive b").code).toBe(0);
-	expect(gate("record").out).toMatch(/Reviewers: .*diff run 4 a \(requested\) high \(waived: b\)/);
+	expect(gate("record").out).toMatch(/Reviewers: .*diff run 4 a \(requested, via sh\) high \(waived: b\)/);
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive gemini").out).toContain("--waive names a seat this round would seat: a, b");
 	expect(readFileSync(join(root, "home/history.jsonl"), "utf8").split("\n").filter(Boolean).length).toBeGreaterThan(5);
 }, 120_000);

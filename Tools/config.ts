@@ -3,6 +3,7 @@
 // working copy, which the change under review can edit, so a change cannot lower its own bar or point the gate at
 // another branch's settings. Call it from the worktree root.
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { loadSettings, type Settings } from "./roster.ts";
 
 // The owner's settings (config.json) and the records that outlive a worktree (history.jsonl, reviews/).
 export const HOME = process.env.SHEPHERD_HOME ?? join(homedir(), ".shepherd");
-export const SKILL_DIR = join(import.meta.dir, "..");
+export const SKILL_DIR = join(import.meta.dirname, "..");
 const REPO_FILE = "shepherd.config.json";
 
 const git = (...args: string[]) => {
@@ -27,7 +28,34 @@ const parse = (file: string, text: string) => {
 	}
 };
 
-export function loadConfig(): { files: string[]; config: Settings; baseRef: string } {
+// The review policy in force, as one short hash, and what differs from the shipped defaults. Every receipt carries the
+// hash, so settings changed in the middle of a run (a lower bar, a dropped reviewer, a removed check) are refused until
+// the round is run again under them, and the pull request shows a policy that is weaker than the defaults.
+export function policyOf(config: Settings, defaults: Settings): { hash: string; changed: string[] } {
+	const view = (s: Settings) => ({
+		authors: s.authors,
+		plan: { ...s.plan, order: s.plan.order ?? Object.keys(s.plan.seats) },
+		diff: { ...s.diff, order: s.diff.order ?? Object.keys(s.diff.seats) },
+		decision: s.decision,
+		simplify: s.simplify,
+		testFiles: s.testFiles,
+		generated: s.generated,
+		precheck: s.precheck,
+	});
+	const sorted = (v: unknown): unknown =>
+		Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])])) : v;
+	const leaves = (v: unknown, path: string, out = new Map<string, string>()) => {
+		if (v && typeof v === "object" && !Array.isArray(v)) for (const [k, x] of Object.entries(v)) leaves(x, path ? `${path}.${k}` : k, out);
+		else out.set(path, JSON.stringify(v));
+		return out;
+	};
+	const [now, base] = [config, defaults].map((s) => leaves(sorted({ ...view(s), merge: { maxBehind: s.merge.maxBehind } }), ""));
+	// Named to three levels (`plan.seats.codex`), so one changed seat is one entry.
+	const changed = [...new Set([...now.keys(), ...base.keys()].filter((k) => now.get(k) !== base.get(k)).map((k) => k.split(".").slice(0, 3).join(".")))];
+	return { hash: createHash("sha256").update(JSON.stringify(sorted(view(config)))).digest("hex").slice(0, 10), changed };
+}
+
+export function loadConfig(): { files: string[]; config: Settings; baseRef: string; policy: { hash: string; changed: string[] } } {
 	const defaultsFile = join(SKILL_DIR, "shepherd.defaults.json");
 	const userFile = join(HOME, "config.json");
 	const defaults = parse(defaultsFile, readFileSync(defaultsFile, "utf8"));
@@ -51,7 +79,7 @@ export function loadConfig(): { files: string[]; config: Settings; baseRef: stri
 	const baseRef = refOf(config.remote, config.base);
 	if (!git("rev-parse", "--verify", "-q", baseRef))
 		throw new Error(`the base branch ${baseRef} does not exist here; fetch it, or set "base" and "remote" in ${userFile} ("remote": "" for a local branch)`);
-	return { files: [defaultsFile, found.label, ...(existsSync(userFile) ? [userFile] : [])], config, baseRef };
+	return { files: [defaultsFile, found.label, ...(existsSync(userFile) ? [userFile] : [])], config, baseRef, policy: policyOf(config, loadSettings(defaults)) };
 }
 
 // Working files (manifests, logs) stay out of every tree a round fingerprints and precheck checks: the settings' tmpDir

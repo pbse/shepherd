@@ -1,0 +1,36 @@
+#!/bin/sh
+# Runs one Shepherd tool on Bun or Node, whichever this machine has.
+#   shepherd gate <plan|diff|proceed|record|decide|close|merge|handoff|roster|settings|workspace|cap-report> ...
+#   shepherd precheck [--replay <files>]
+#   shepherd tracker <issue|comment|state|assign|create> ...
+#   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
+#   shepherd doctor            is this machine and repository ready?
+#   shepherd init [--force]    write ~/.shepherd/config.json for the reviewers this machine has
+set -eu
+
+# This script's real folder, through any symlink to it.
+self=$0
+while [ -L "$self" ]; do
+	link=$(readlink "$self")
+	case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+root=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
+
+tool=${1:-}
+[ $# -gt 0 ] && shift
+case $tool in
+	gate | precheck | tracker | metrics) file=$tool.ts ;;
+	doctor | init) file=setup.ts; set -- "$tool" "$@" ;;
+	*) sed -n '2,8p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+esac
+
+# Bun must not load the working directory's .env into a reviewer or a check; Node never does.
+runtime=${SHEPHERD_RUNTIME:-}
+if [ -z "$runtime" ]; then
+	if command -v bun >/dev/null 2>&1; then runtime=bun; else runtime=node; fi
+fi
+case $runtime in
+	bun) exec bun --no-env-file "$root/Tools/$file" "$@" ;;
+	node) exec node --experimental-strip-types --no-warnings "$root/Tools/$file" "$@" ;;
+	*) echo "shepherd: SHEPHERD_RUNTIME must be bun or node" >&2; exit 2 ;;
+esac

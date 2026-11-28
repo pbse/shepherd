@@ -4,10 +4,15 @@
 	"type": "module",
 	"scripts": {
 		"test": "bun test",
+		"test:node": "SHEPHERD_RUNTIME=node bun test Tools/smoke.test.ts",
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {
 		"@types/bun": "latest",
 		"typescript": "^5"
-	}
+	},
+	"engines": {
+		"node": ">=22.6"
+	},
+	"description": "Agent skill that carries one ticket to the base branch through cross-model review gates and one human merge gate"
 }

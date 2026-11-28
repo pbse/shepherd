@@ -162,10 +162,18 @@ export function expectedSeats(s: Settings, stage: Stage, author: string): string
 	if (names.length < s[stage].count) return { error: `${stage} needs ${s[stage].count} reviewers outside the ${family} family and has ${names.length} (${names.join(", ") || "none"})` };
 	return names.slice(0, s[stage].count);
 }
-// A path matcher over glob patterns (testFiles, generated paths, precheck.tests.first).
+// A path matcher over glob patterns (testFiles, generated paths, precheck.tests.first): `**` crosses folders, `*` and `?`
+// stay inside one name. Written out, so the tools need no runtime's own glob.
+const globRe = (glob: string) =>
+	new RegExp(
+		`^${glob
+			.split(/(\*\*\/|\*\*|\*|\?)/)
+			.map((part) => (part === "**/" ? "(?:.*/)?" : part === "**" ? ".*" : part === "*" ? "[^/]*" : part === "?" ? "[^/]" : part.replace(/[.+^$${}()|[\]\\]/g, "\\$&")))
+			.join("")}$`,
+	);
 export const matcher = (globs: string[]) => {
-	const compiled = globs.map((g) => new Bun.Glob(g));
-	return (p: string) => compiled.some((g) => g.match(p));
+	const compiled = globs.map(globRe);
+	return (p: string) => compiled.some((re) => re.test(p));
 };
 
 // A pattern's one `*` is a dotted version, and the highest wins in numeric order: gpt-6.2-sol > gpt-6.1-sol > gpt-6-sol >
@@ -274,6 +282,22 @@ export function planCard(text: string, verdict: string, bar: number): { scores: 
 	if ((verdict === "FAIL") !== blocking > 0) return { error: `VERDICT: ${verdict} with BLOCKING: ${blocking}` };
 	if (verdict === "PASS" && total < bar) return { error: `VERDICT: PASS at ${total}/40, under ${bar}` };
 	return { scores, total, blocking };
+}
+// A diff answer's BLOCKING count, checked against its finding lines and its verdict, as planCard checks a plan answer's.
+export function countCheck(text: string, verdict: string): string | undefined {
+	const counts = text.split("\n").flatMap((l) => l.match(COUNT)?.[1] ?? []);
+	if (counts.length !== 1) return `${counts.length} BLOCKING count lines, need one`;
+	const [blocking, findings] = [Number(counts[0]), blockingLines(text).length];
+	if (blocking !== findings) return `BLOCKING: ${blocking} with ${findings} BLOCKING findings`;
+	if ((verdict === "FAIL") !== blocking > 0) return `VERDICT: ${verdict} with BLOCKING: ${blocking}`;
+	return undefined;
+}
+// A pull request's checks as `gh pr checks --json name,bucket` lists them: why its head is not ready to merge, if it is not.
+export function checksVerdict(checks: { name: string; bucket: string }[]): string | undefined {
+	const named = (...buckets: string[]) => [...new Set(checks.filter((c) => buckets.includes(c.bucket)).map((c) => c.name))];
+	const [failed, pending] = [named("fail", "cancel"), named("pending")];
+	if (failed.length) return `failed: ${failed.join(", ")}`;
+	return pending.length ? `still running: ${pending.join(", ")}` : undefined;
 }
 // A review's "Could not verify" list: from a line that starts with it, as a heading or inline, to a blank line after
 // content, a SCORES, BLOCKING or VERDICT line, or a heading. A list of only "none" is nothing.
@@ -579,11 +603,16 @@ export function pendingRule7(receipts: any[]): { run: number; seats: string[] } 
 // The cap (SKILL.md rule 8): the last `after` counted rounds of a stage after its last orchestrator closure, when each had a failing seat.
 export const countedRounds = (receipts: any[], stage: string) =>
 	receipts.filter((r) => r.kind === "gate" && r.stage === stage && !r.void && !r.cancelled && r.seats.every((s: { verdict?: string }) => s.verdict));
+// A round in which a seat answered FAIL is a failed round even when it did not complete (stopped, void, or another seat
+// unanswered). Otherwise stopping a round at its first FAIL would buy a fresh try that the cap never counts.
+export const failedAnyway = (r: any): boolean =>
+	(r.seats ?? []).some((s: any) => s.verdict === "FAIL" || (s.attempts ?? []).some((a: any) => a.verdict === "FAIL" && !a.why));
 export function capRuns(receipts: any[], stage: string, after = 2): number[] | undefined {
-	const rounds = countedRounds(receipts, stage);
+	const counted = new Set(countedRounds(receipts, stage));
+	const rounds = receipts.filter((r) => r.kind === "gate" && r.stage === stage && (counted.has(r) || failedAnyway(r)));
 	const closed = new Set(receipts.filter((r) => r.kind === "close" && r.stage === stage).map((r) => r.run));
 	const since = rounds.slice(rounds.map((r) => closed.has(r.run)).lastIndexOf(true) + 1).slice(-after);
-	return since.length === after && since.every((r) => r.seats.some((s: { verdict?: string }) => s.verdict === "FAIL")) ? since.map((r) => r.run) : undefined;
+	return since.length === after && since.every(failedAnyway) ? since.map((r) => r.run) : undefined;
 }
 // The last failure of the stage's latest capped run of rounds, when a decision can be made on it: one author and one
 // plan decision throughout, every expected seat (rule 1) answering on the model it asked for. An uncounted attempt
@@ -600,6 +629,8 @@ export function capSource(rows: any[], stage: Stage, expected: (author: string) 
 	const seats = expected(last.author);
 	if (!seats) return undefined;
 	for (const round of rounds) {
+		// A decider reads whole reviews, so a round that did not complete leaves the decision to the owner.
+		if (round.void || round.cancelled) return undefined;
 		if (round.seats.length !== seats.length || !seats.every((name) => round.seats.some((s: any) => s.seat === name))) return undefined;
 		if (round.seats.some((s: any) => !["PASS", "FAIL"].includes(s.verdict) || !s.attempts?.at(-1)?.requested ||
 			unexplained(s.attempts.at(-1)) || (stage === "plan" && !s.card))) return undefined;

@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 // Shepherd stage 4: on the staged tree, inside the time budget, run the repository's own checks (settings:
 // precheck.steps) and its unit tests (settings: precheck.tests), the files most likely to fail first.
-//   bun --no-env-file <skill>/Tools/precheck.ts                         (from the worktree root, after staging)
-//   bun --no-env-file <skill>/Tools/precheck.ts --replay <test files>   (a base log, to stdout)
+//   <skill>/bin/shepherd precheck                         (from the worktree root, after staging)
+//   <skill>/bin/shepherd precheck --replay <test files>   (a base log, to stdout)
 // Exit 0: nothing ran red. Exit 1: a step failed. Exit 2: refused or void.
 
 import { spawn, spawnSync } from "node:child_process";
@@ -26,7 +26,7 @@ function git(...args: string[]): string {
 }
 
 // Bun would load .env into this process, and the steps would see values CI never sets.
-if (!process.execArgv.includes("--no-env-file")) refuse("run it as `bun --no-env-file .../precheck.ts`, as CI loads no .env");
+if (process.versions.bun && !process.execArgv.includes("--no-env-file")) refuse("run it through bin/shepherd (or as `bun --no-env-file .../precheck.ts`), as CI loads no .env");
 process.chdir(git("rev-parse", "--show-toplevel"));
 const loaded = (() => {
 	try {
@@ -117,15 +117,17 @@ const prior: any[] = (existsSync(join(shepherd, "receipts.jsonl")) ? readFileSyn
 // checks only the change since (SKILL.md stage 4): the candidate is parented on that tree, so a command that selects by
 // {base}...{candidate} reads just the delta.
 const startRun = prior.filter((r) => cleanStart(r, prior)).at(-1);
+// The scratch commits below are never pushed, and must not need a git identity this machine may not have.
+const IDENT = ["-c", "user.name=Shepherd", "-c", "user.email=shepherd@localhost"];
 const from =
 	startRun && spawnSync("git", ["cat-file", "-e", `${startRun.tree}^{tree}`]).status === 0
-		? git("commit-tree", startRun.tree, "-p", base, "-m", "precheck start")
+		? git(...IDENT, "commit-tree", startRun.tree, "-p", base, "-m", "precheck start")
 		: undefined;
-const cand = git("commit-tree", tree, "-p", from ?? "HEAD", "-m", "precheck");
+const cand = git(...IDENT, "commit-tree", tree, "-p", from ?? "HEAD", "-m", "precheck");
 const refs = { base: from ?? base, candidate: cand };
 if (from) console.log(`precheck: incremental, from the clean run that started at ${startRun.start} (tree ${startRun.tree.slice(0, 10)})`);
 const receipt = (fields: object) => {
-	const row = { kind: "precheck", start, end: Date.now(), base, tree, ...fields };
+	const row = { kind: "precheck", start, end: Date.now(), base, tree, policy: loaded.policy.hash, ...fields };
 	appendFileSync(join(shepherd, "receipts.jsonl"), `${JSON.stringify(row)}\n`);
 	// The user-level copy outlives the worktree, as gate.ts's does; a failed copy never fails precheck.
 	try {
