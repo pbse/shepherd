@@ -139,3 +139,7 @@ bun install && bun test && bun run test:node && bun run typecheck
 ```
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)**. Most ideas fit as a new setting.
+
+## License
+
+[MIT](LICENSE)
