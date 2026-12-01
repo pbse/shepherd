@@ -21,7 +21,7 @@ Shepherd makes a careless or over-eager agent hard to get past, and makes every 
 - **A reviewer that is wrong.** Reviewers are language models. They miss bugs, and text in a diff can still sway them.
 - **Tests weakened after the review.** By default, test files may change after the review without a new round, and the record lists them. Set `"testFiles": []` to send every later change back to review.
 - **What your settings run.** Reviewer seats, the decider, precheck steps and the worktree and merge commands are commands from the settings. A repository's `shepherd.config.json` is trusted the way its `package.json` scripts are. Run Shepherd only in repositories you trust.
-- **Where your code goes.** Each reviewer's provider sees the code it reviews. A decision service sees the plan's acceptance criteria, the findings and your evidence. Use `"decision": {"by": "owner"}` to send nothing.
+- **Where your code goes.** Each reviewer's provider sees the code it reviews. Decision requests, including stdin for a command decider, contain fixed choices and bounded facts about the review. Finding text and example inputs stay in local files. Mark a finding `private` when choosing a next step requires that detail. A configured command still runs with your account’s access.
 
 ## Reporting a problem
 
