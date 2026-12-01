@@ -512,7 +512,7 @@ export function skippedRed(earlier: { start: number; red: string[] }[], skipped:
 export const cleanStart = (r: any, runs: any[] = []): boolean => {
 	if (r?.kind !== "precheck" || r.void || (r.red ?? []).length || r.unattributed || !neutralSkips(r)) return false;
 	if (r.since === undefined) return true;
-	const from = runs.filter((x) => x?.kind === "precheck" && x.start === r.since && x.base === r.base);
+	const from = runs.filter((x) => x?.kind === "precheck" && x.start === r.since && x.base === r.base && x.policy === r.policy);
 	return from.length === 1 && from[0].start < r.start && cleanStart(from[0], runs);
 };
 
@@ -607,6 +607,10 @@ export const countedRounds = (receipts: any[], stage: string) =>
 // unanswered). Otherwise stopping a round at its first FAIL would buy a fresh try that the cap never counts.
 export const failedAnyway = (r: any): boolean =>
 	(r.seats ?? []).some((s: any) => s.verdict === "FAIL" || (s.attempts ?? []).some((a: any) => a.verdict === "FAIL" && !a.why));
+export function canReread(failed: { tree: string; base: string; author: string }, base: string, tree: string, author: string, flags: string[]) {
+	return failed.base === base && failed.tree === tree && failed.author === author &&
+		!["--delta", "--waive", "--cap-decision"].some(f => flags.includes(f));
+}
 export function capRuns(receipts: any[], stage: string, after = 2): number[] | undefined {
 	const counted = new Set(countedRounds(receipts, stage));
 	const rounds = receipts.filter((r) => r.kind === "gate" && r.stage === stage && (counted.has(r) || failedAnyway(r)));
@@ -663,4 +667,40 @@ export function riskOrder(
 	return [...new Set([...o.earlier, ...files])]
 		.filter((f) => o.fits || group(f) <= 4)
 		.sort((a, b) => group(a) - group(b) || (group(a) === 3 ? runs(b) - runs(a) : 0));
+}
+
+// Per delivery. A duplicate mark keeps its first time; an unanswered question is never given an invented end.
+export function timingSummary(rows: { kind: string; event?: string; id?: string; start: number }[]) {
+	const marks = rows.filter(r => r.kind === "clock" && Number.isFinite(r.start)).sort((a, b) => a.start - b.start);
+	if (!marks.length) return undefined;
+	const cutoff = marks.find(r => r.event === "pr-open")?.start ?? Infinity;
+	const intervals = { owner: [] as number[][], pause: [] as number[][] };
+	let pending = 0, unmatched = 0;
+	for (const [open, close, category] of [["asked", "answered", "owner"], ["paused", "resumed", "pause"]] as const) {
+		const starts = new Map<string, number>(), ends = new Map<string, number>();
+		for (const mark of marks) {
+			const times = mark.event === open ? starts : mark.event === close ? ends : undefined;
+			if (mark.id && times && !times.has(mark.id)) times.set(mark.id, mark.start);
+		}
+		for (const [id, begin] of starts) {
+			if (begin > cutoff) continue;
+			const end = ends.get(id);
+			if (end === undefined) pending++;
+			else if (end < begin) unmatched++;
+			else intervals[category].push([begin, Math.min(cutoff, end)]);
+		}
+		for (const [id, end] of ends) if (end <= cutoff && (starts.get(id) ?? Infinity) > cutoff) unmatched++;
+	}
+	function duration(spans: number[][]) {
+		let last = -Infinity, total = 0;
+		for (const [begin, end] of spans.sort((a, b) => a[0] - b[0])) {
+			total += Math.max(0, end - Math.max(begin, last));
+			last = Math.max(last, end);
+		}
+		return total;
+	}
+	return {
+		ownerMs: duration(intervals.owner), pausedMs: duration(intervals.pause),
+		unionMs: duration([...intervals.owner, ...intervals.pause]), pending, unmatched, prOpened: Number.isFinite(cutoff)
+	};
 }

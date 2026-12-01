@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "bun:test";
-import { capOptions, chooseAtCap } from "./cap-decision";
+import { capOptions, chooseAtCap, ownerRepairProof, readChoiceOrder } from "./cap-decision";
 import { policyOf } from "./config";
 import {
 	capSource,
@@ -15,6 +15,7 @@ import {
 	acceptanceLine,
 	changedNames,
 	cleanStart,
+	timingSummary,
 	skippedRed,
 	orderHits,
 	pendingRule7,
@@ -222,6 +223,7 @@ describe("precheck clean start", () => {
 		const latest = { ...full, tree: "t3", start: 3, since: 2 };
 		// A fourth run started from run 1; the latest clean run, run 3, now qualifies too.
 		expect(cleanStart(latest, [full, inc, latest])).toBe(true);
+		expect(cleanStart({ ...latest, policy: "new" }, [full, { ...inc, policy: "old" }])).toBe(false);
 		expect(cleanStart(inc, [inc])).toBe(false);
 		expect(cleanStart(latest, [{ ...full, base: "moved" }, inc, latest])).toBe(false);
 		expect(cleanStart(latest, [full, { ...inc, red: ["unit tests"] }, latest])).toBe(false);
@@ -622,12 +624,38 @@ describe("the round cap", () => {
 		finding.kind = "owner";
 		expect(Object.keys(actions("diff"))).toEqual(["owner"]);
 	});
+	it("withholds every review purchase with a broken neighbor while keeping a settled plan handoff", () => {
+		const original = { input: "original", expected: "three", observed: "three" };
+		const neighbor = { input: "neighbor", expected: "zero", observed: "three" };
+		const checks = { reference: "local probe", original, neighbor };
+		const repair = { kind: "repair", issue: "required", evidence: "local", next: "fix", checks, smallerChecks: checks };
+		const optional = { kind: "optional", issue: "optional", evidence: "local", next: "defer" };
+		const packet = { promise: "count each row", previous: "wrong count", smallerFix: "reuse counter", findings: { a: repair, b: optional } };
+		const options = () => Object.keys(capOptions(packet, packet.findings, packet.promise, "diff", false));
+		expect(options()).toEqual(["owner"]);
+		const ownerProof = () => ownerRepairProof({ run: 2, findings: packet.findings }, 2, packet.findings);
+		expect(ownerProof).toThrow(/original and neighboring/);
+		expect(() => ownerRepairProof({ run: 1, findings: packet.findings }, 2, packet.findings)).toThrow(/latest/);
+		neighbor.observed = "zero";
+		expect(ownerProof()).toBe(packet.findings);
+		expect(options()).toEqual(["review", "narrow", "followup", "owner"]);
+		repair.smallerChecks = { ...checks, neighbor: { ...neighbor, input: "different" } };
+		expect(options()).toEqual(["review", "followup", "owner"]);
+		repair.kind = "private";
+		expect(options()).toEqual(["owner"]);
+	});
 	it("uses both option orders on each provider and sends disagreement to the owner", async () => {
 		for (const model of ["jev-1.13.0", "gpt-6-luna"] as const) {
 			const options = { review: "Review the repair", owner: "Ask the owner" };
 			const send = async (_url: unknown, init?: RequestInit) => {
 				const data = JSON.parse(String(init?.body));
 				const openai = model === "gpt-6-luna";
+				const safeState = {
+					stage: "diff", reviewsLeft: 2, previousDecision: "none", originalAndNeighborPassed: true,
+					findings: { repair: 1, "diff-proof": 0, test: 0, fixture: 0, "existing-query": 0, optional: 0, owner: 0, private: 0 }
+				};
+				expect(data).toEqual(openai ? { model, input: [{ role: "user", content: [{ type: "input_json", data: safeState }] }], questions: expect.any(Array) } :
+					{ model, state: safeState, questions: expect.any(Object) });
 				const order = openai ? data.questions.map((q: any) => q.choices.map((c: any) => c.value)) :
 					Object.values(data.questions).map((q: any) => Object.keys(q.criteria));
 				expect(order).toEqual([["review", "owner"], ["owner", "review"]]);
@@ -638,25 +666,48 @@ describe("the round cap", () => {
 				});
 				return Response.json({ model, answers: openai ? answers : Object.fromEntries(answers.map((a) => [a.name, a])) });
 			};
-			const result = await chooseAtCap(model, "test", {}, options, THRESHOLDS, send);
+			const marker = "fictional-local-only";
+			const original = { input: marker, expected: marker, observed: marker };
+			const checks = { reference: marker, original, neighbor: { ...original, input: marker + " neighbor" } };
+			const finding = { kind: "repair", issue: marker, evidence: marker, next: marker, checks, smallerChecks: checks };
+			const local = { stage: "diff" as const, reviewsLeft: 2, previousDecision: marker, findings: { [marker]: finding }, promise: marker, previous: marker, smallerFix: marker };
+			const result = await chooseAtCap(model, "test", local, { ...options, review: marker }, THRESHOLDS, send);
 			expect(result.action).toBe("owner");
 			expect(result.pick).toHaveProperty("reason", "disagreement");
+			finding.kind = "private";
+			let calls = 0;
+			await expect(chooseAtCap(model, "test", local, options, THRESHOLDS, async () => { calls++; return new Response(); })).rejects.toThrow(/local owner/);
+			expect(calls).toBe(0);
+
+		}
+	});
+	it("reports no repair check for a settled plan handoff on either provider", async () => {
+		const item = { kind: "existing-query", issue: "filter by job", evidence: "job recorded", next: "read the settled result" };
+		for (const model of ["jev-1.13.0", "gpt-6-luna"] as const) {
+			let sent: any;
+			const send = async (_url: string, init: RequestInit) => {
+				const body = JSON.parse(String(init.body));
+				sent = body.state ?? body.input[0].content[0].data;
+				return new Response("", { status: 503 });
+			};
+			await expect(chooseAtCap(model, "test", { stage: "plan", reviewsLeft: 2, findings: { a: item } }, { implement: "", owner: "" }, THRESHOLDS, send)).rejects.toThrow(/503/);
+			expect(sent).not.toHaveProperty("originalAndNeighborPassed");
 		}
 	});
 	it("reads an OpenAI Decisions reply with no model field, matching answers by name", async () => {
 		const options = { review: "Review the repair", owner: "Ask the owner" };
 		const answer = (name: string) => ({ name, type: "choice", choice: "review", probabilities: [{ value: "review", probability: 0.9 }, { value: "owner", probability: 0.1 }] });
 		const send = async () => Response.json({ answers: [answer("route_forward"), answer("route_reverse")], usage: { input_tokens: 10 } });
-		expect((await chooseAtCap("gpt-6-luna", "test", {}, options, THRESHOLDS, send)).action).toBe("review");
+		expect((await chooseAtCap("gpt-6-luna", "test", { stage: "plan", reviewsLeft: 6, findings: {} }, options, THRESHOLDS, send)).action).toBe("review");
 	});
 	it("can spend one review at the existing choice floor but requires stronger evidence to start coding", async () => {
 		for (const choice of ["review", "implement"] as const) {
 			const options = { [choice]: "Next step", owner: "Ask the owner" };
 			const answer = { type: "choice", choice, probabilities: { [choice]: 0.8, owner: 0.2 } };
 			const send = async () => Response.json({ model: "jev-1.13.0", answers: { route_forward: answer, route_reverse: answer } });
-			expect((await chooseAtCap("jev-1.13.0", "test", {}, options, THRESHOLDS, send)).action).toBe(choice === "review" ? "review" : "owner");
+			expect((await chooseAtCap("jev-1.13.0", "test", { stage: "plan", reviewsLeft: 6, findings: {} }, options, THRESHOLDS, send)).action).toBe(choice === "review" ? "review" : "owner");
 			// The floors are settings: a lower one for implementing lets the same evidence through.
-			expect((await chooseAtCap("jev-1.13.0", "test", {}, options, { ...THRESHOLDS, acceptImplement: 0.7 }, send)).action).toBe(choice);
+			expect((await chooseAtCap("jev-1.13.0", "test", { stage: "plan", reviewsLeft: 6, findings: {} }, options, { ...THRESHOLDS, acceptImplement: 0.7 }, send)).action).toBe(choice);
 		}
 	});
 	it("caps after two failing rounds in a row, counted from the stage's last orchestrator closure", () => {
@@ -668,4 +719,19 @@ describe("the round cap", () => {
 		expect(capRuns([...closed, round(4, "PASS", "FAIL")], "diff")).toBeUndefined();
 		expect(capRuns([...closed, round(4, "PASS", "FAIL"), round(5, "FAIL", "PASS")], "diff")).toEqual([4, 5]);
 	});
+});
+describe("observed delivery time", () => {
+	it("deduplicates re-asks, clips at PR open, preserves missing ends, and unions overlapping waits", () => {
+		const mark = (event: string, id: string, start: number) => ({ kind: "clock", event, id, start });
+		const rows = [mark("answered", "1", 70), mark("asked", "1", 10), mark("asked", "1", 30),
+		mark("paused", "2", 40), mark("resumed", "2", 80), mark("pr-open", "0", 75),
+		mark("asked", "3", 72), mark("asked", "4", 90), mark("answered", "5", 30)];
+		expect(timingSummary(rows)).toEqual({ ownerMs: 60, pausedMs: 35, unionMs: 65, pending: 1, unmatched: 1, prOpened: true });
+		expect(timingSummary([mark("answered", "9", 10), mark("pr-open", "0", 15), mark("asked", "9", 20)])?.unmatched).toBe(1);
+		expect(timingSummary([])).toBeUndefined();
+	});
+});
+
+it("refers an invalid probability distribution to the owner", () => {
+	expect(readChoiceOrder({ type: "choice", choice: "implement", probabilities: { implement: .95, owner: .65 } }, ["implement", "owner"]).ok).toBe(false);
 });

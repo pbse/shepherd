@@ -72,7 +72,7 @@ The session model orchestrates and, unless you say otherwise, writes the code. E
 }
 ```
 
-A decider never approves a failing change. It picks the next step among those the evidence allows: review a checked repair, take a smaller repair, track optional work separately, start implementing a settled plan, or ask the owner. A command decider reads `{"state", "options"}` on stdin and prints `{"action", "reason"}`. A decision service is asked in both option orders and must agree with itself. Any failure, doubt or unoffered action goes to the owner. What is sent is the plan's acceptance criteria, the reviewers' findings and your evidence for each, so check that it may leave your machine, or use `owner`.
+A decider never approves a failing change. It picks the next step among those the evidence allows: review a checked repair, take a smaller repair, track optional work separately, start implementing a settled plan, or ask the owner. A command decider reads `{"state", "options"}` on stdin and prints `{"action", "reason"}`. A decision service is asked in both option orders and must agree with itself. Any failure, doubt or unoffered action goes to the owner. Both hosted services and a command’s JSON input receive fixed choices, review stage, remaining budget, previous action, capped counts by kind, and the repair-check result when applicable. The full evidence stays in the local packet. Use the `private` kind for an owner-only decision.
 
 ## Tickets
 
@@ -108,7 +108,7 @@ Steps run on the staged tree inside the budget; what the budget does not reach i
 
 ## Merge
 
-The default merges with `gh pr merge {pr} --squash --match-head-commit {sha}`, which refuses a head other than the approved commit. For a merge queue, set `merge.command` to what enqueues the PR (a label, a comment) and describe the wait in `SHEPHERD.md`.
+The default merges with `gh pr merge {pr} --squash --match-head-commit {sha}`, which refuses a head other than the approved commit. For a custom queue, pass `{sha}` to a command that binds its queue entry to that commit and invalidates it on a later push. A label alone cannot enforce this. The gate rechecks the head before calling the adapter; the adapter must enforce the match when it merges.
 
 ## `SHEPHERD.md`
 
@@ -133,8 +133,9 @@ Everything runs through `shepherd`, on Bun or Node (set `SHEPHERD_RUNTIME=node` 
 | `shepherd gate decide <stage> [evidence.json]` | The decision after failed rounds. |
 | `shepherd gate close <record.json>` | Close one dissent that is only plan wording. |
 | `shepherd gate record [--head <sha>]` | The pull request's record lines, and whether the tree is approved. |
-| `shepherd gate merge <PR> --approved "<your words>"` | Merge, once the head is approved, fresh and green. |
-| `shepherd gate handoff`, `cap-report` | The resume comment; past decisions. |
+| `shepherd gate merge <PR> --head <approved-commit-SHA> --approved "<your words>"` | Merge, once the head is approved, fresh and green. |
+| `shepherd gate clock <delivery> <event> <id> [reason]`, `cap-report` | Mark or report owner questions, pauses and PR opening for this repository. |
+| `shepherd gate handoff` | Print the resume comment. |
 | `shepherd precheck` | Your checks, on the staged tree. |
 | `shepherd tracker issue\|comment\|state\|assign\|create` | The ticket, on Linear or GitHub Issues. |
 | `shepherd metrics` | Merged pull requests with Shepherd's records against the rest. |

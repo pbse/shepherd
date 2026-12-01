@@ -64,7 +64,9 @@ export function loadConfig(): { files: string[]; config: Settings; baseRef: stri
 	const refOf = (remote: string, base: string) => (remote && git("remote", "get-url", remote) ? `${remote}/${base}` : base);
 	// Where to look first: the owner's file says, else the remote's default branch, else the shipped default.
 	const remote: string = user.remote ?? defaults.remote;
-	const start = user.base ? refOf(remote, user.base) : git("symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`) || refOf(remote, defaults.base);
+	const remoteHead = remote && git("symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`);
+	const defaultBase = remoteHead ? remoteHead.slice(remote.length + 1) : defaults.base;
+	const start = refOf(remote, user.base ?? defaultBase);
 	const at = (ref: string) => {
 		const fork = git("merge-base", ref, "HEAD");
 		const shown = fork ? spawnSync("git", ["show", `${fork}:${REPO_FILE}`], { encoding: "utf8" }) : undefined;
@@ -73,9 +75,11 @@ export function loadConfig(): { files: string[]; config: Settings; baseRef: stri
 	};
 	let found = at(start);
 	// The default branch's settings may name another base branch (a release branch): its settings are the ones in force.
-	const named = refOf(user.remote ?? found.repo.remote ?? defaults.remote, user.base ?? found.repo.base ?? defaults.base);
+	const targetRemote = user.remote ?? found.repo.remote ?? defaults.remote;
+	const targetBase = user.base ?? found.repo.base ?? defaultBase;
+	const named = refOf(targetRemote, targetBase);
 	if (named !== start && git("rev-parse", "--verify", "-q", named)) found = at(named);
-	const config = loadSettings(defaults, found.repo, user);
+	const config = loadSettings(defaults, { ...found.repo, remote: targetRemote, base: targetBase }, user);
 	const baseRef = refOf(config.remote, config.base);
 	if (!git("rev-parse", "--verify", "-q", baseRef))
 		throw new Error(`the base branch ${baseRef} does not exist here; fetch it, or set "base" and "remote" in ${userFile} ("remote": "" for a local branch)`);

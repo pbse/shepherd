@@ -112,7 +112,7 @@ const prior: any[] = (existsSync(join(shepherd, "receipts.jsonl")) ? readFileSyn
 	.split("\n")
 	.filter(Boolean)
 	.map((line) => JSON.parse(line))
-	.filter((r) => r.kind === "precheck" && r.base === base);
+	.filter((r) => r.kind === "precheck" && r.base === base && r.policy === loaded.policy.hash);
 // A rerun on this fork point starts from its last clean run (chained to a clean full run) whose tree still exists, and
 // checks only the change since (SKILL.md stage 4): the candidate is parented on that tree, so a command that selects by
 // {base}...{candidate} reads just the delta.

@@ -1,8 +1,8 @@
 // One run through the gate on a throwaway repository, with two fake reviewers (command seats) and a command decider:
-// plan round, proceed, two failed diff rounds, the decision, the round it buys, precheck and the approval.
+// Plan round, proceed, a failed diff round, the decision, the round it buys, precheck and the approval.
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -10,13 +10,15 @@ const tools = import.meta.dir;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "shepherd-smoke-")));
 const repo = join(root, "repo");
 const fake = join(root, "fake");
-const env = { ...process.env, SHEPHERD_HOME: join(root, "home"), FAKE: fake };
+const env = { ...process.env, PATH: fake + ":" + process.env.PATH, SHEPHERD_HOME: join(root, "home"), FAKE: fake };
 const sh = (command: string) => {
 	const r = spawnSync("sh", ["-c", command], { cwd: repo, env, encoding: "utf8" });
 	return { code: r.status, out: `${r.stdout}${r.stderr}` };
 };
 // Through the launcher, so `SHEPHERD_RUNTIME=node bun test` runs the same flow on Node.
-const shepherd = join(tools, "../bin/shepherd");
+const install = join(root, "skill");
+for (const path of ["bin", "Tools", "shepherd.defaults.json"]) cpSync(join(tools, "..", path), join(install, path), { recursive: true });
+const shepherd = join(install, "bin/shepherd");
 const gate = (args: string) => sh(`${shepherd} gate ${args}`);
 const seat = (name: string, review: string) => writeFileSync(join(fake, name), review);
 const PASS = "Could not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
@@ -28,7 +30,7 @@ const settings = {
 	simplify: null,
 	plan: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
 	diff: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
-	decision: { by: { command: ["sh", "-c", `cat >/dev/null; echo '{"action":"review","reason":"the repair was checked on the failing input"}'`] } },
+	decision: { after: { plan: 2, diff: 1 }, ceiling: 7, by: { command: ["sh", "-c", `cat >"$FAKE/decision-input"; echo '{"action":"review","reason":"the repair was checked on the failing input"}'`] } },
 };
 
 it("carries a change from plan to approval on the settings' reviewers and decider", () => {
@@ -46,7 +48,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(roster.out).toContain("base main;");
 	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "repo-worktrees/ABC-2-next"), create: `git worktree add -b ABC-2-next ${join(root, "repo-worktrees/ABC-2-next")} main` });
 	expect(roster.out).toMatch(/plan\s+a\s+command\s+a high, 1m/);
-	expect(roster.out).toContain("decision: command:sh after 2/2 failed rounds");
+	expect(roster.out).toContain("decision: command:sh after 2/1 failed rounds");
 	sh("git checkout -q shepherd.config.json");
 
 	// Plan round and its decision.
@@ -69,46 +71,70 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	writeFileSync(join(root, "home/config.json"), "{}");
 	expect(gate("proceed").out).toContain("Plan: pass run 1 (a 38/40, b 38/40)");
 
-	// Two failed diff rounds, then the next round needs a decision.
+	// The configured one-round cap applies even on the first failure. Then the next round needs a decision.
 	writeFileSync(join(repo, "a.ts"), "export const greet = (name: string) => `hello`;\n");
 	sh("git add -A");
 	seat("a", FAIL);
 	seat("b", PASS);
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok").code).toBe(0);
-	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok").code).toBe(0);
 	const capped = gate("diff .shepherd/tmp/m.md --author claude --stale-ok");
 	expect(capped.code).toBe(2);
-	expect(capped.out).toContain("diff runs 1 and 2 failed");
+	expect(capped.out).toContain("diff runs 1 failed");
 
 	// The decider is the settings' command: the template, the evidence, its pick.
+	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --more-rounds "one repair"').out).toContain("--repair-checks");
 	const template = JSON.parse(gate("decide diff --stale-ok").out);
 	expect(Object.keys(template.findings)).toEqual(["a 1"]);
 	template.previous = "Added the parameter";
 	Object.assign(template.findings["a 1"], { kind: "repair", evidence: "greet('x') returns hello", next: "Interpolate the name and check greet('x')" });
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
-	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 2, command:sh (model), review: the repair was checked on the failing input");
+	const original = { input: "one name", expected: "hello Ada", observed: "hello Ada" };
+	const neighbor = { input: "another name", expected: "hello Lin", observed: "wrong name" };
+	const finding = template.findings["a 1"];
+	finding.kind = "private";
+	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
+	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("private-context");
+	expect(existsSync(join(fake, "decision-input"))).toBe(false);
+	finding.kind = "repair";
+	finding.checks = { reference: "local-evidence-marker", original, neighbor };
+	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
+	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").code).toBe(2);
+	neighbor.observed = neighbor.expected;
+	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
+	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 1, command:sh (model), review: the repair was checked on the failing input");
+
+	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain("local-evidence-marker");
+	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain(template.promise);
 
 	// The round the decision buys, on the repair.
 	writeFileSync(join(repo, "a.ts"), "export const greet = (name: string) => `hello ${name}`;\n");
 	sh("git add -A");
+	const primary = join(repo, ".git/shepherd/diff-1-a.md");
+	writeFileSync(primary, "unreadable");
 	seat("a", PASS);
-	const bought = gate("diff .shepherd/tmp/m.md --author claude --stale-ok --cap-decision 2");
-	expect(bought.out).toContain("gate: diff run 3");
+	const bought = gate("diff .shepherd/tmp/m.md --author claude --stale-ok --cap-decision 1");
+	expect(bought.out).toContain("gate: diff run 2");
 	expect(bought.code).toBe(0);
 
 	// No approval without precheck on this tree; then approved.
 	expect(gate("record").out).toContain("precheck never ran");
 	expect(sh(`${shepherd} precheck`).code).toBe(0);
 	const record = gate("record");
-	expect(record.out).toContain("Rounds: plan 1, diff 3");
+	expect(record.out).toContain("Rounds: plan 1, diff 2");
 	// The pull request shows the policy the rounds ran under and how it differs from the shipped defaults.
-	expect(record.out).toMatch(/Policy: [0-9a-f]{10}; plan 2 reviewers at 38\/40, diff 2; decider command:sh .*changed from defaults: .*simplify/);
-	expect(record.out).toContain("Approved: diff run 3");
+	expect(record.out).toMatch(/Policy: [0-9a-f]{10}; plan 2 reviewers at 38\/40, diff 2; decider command:sh after 2\/1 failed rounds, the owner from 7\/7; simplicity pass off; changed from defaults: .*decision\.ceiling/);
+	expect(record.out).toContain("Approved: diff run 2");
 	expect(record.code).toBe(0);
 
+	// The owner approved the old commit. A later equivalent tree still needs fresh approval.
+	writeFileSync(join(fake, "gh"), '#!/bin/sh\nif [ "$2" = view ]; then echo \'{"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"1111111111111111111111111111111111111111","labels":[]}\'; else exit 1; fi\n');
+	chmodSync(join(fake, "gh"), 0o755);
+	expect(gate("merge 1 --head 2222222222222222222222222222222222222222 --approved yes").out).toContain("changed since approval");
+	expect(gate("merge 1 --approved yes").out).toContain("--head");
 	// The committed head is approved while it is close to its base, and refused once the base has moved past the limit.
 	sh("git -c user.name=t -c user.email=t@t commit -q -m change");
-	expect(gate("record --head HEAD").out).toContain("Approved: diff run 3");
+	writeFileSync(join(repo, ".git/shepherd/diff-2-a.md"), "corrupt");
+	expect(gate("record --head HEAD").out).toContain("Approved: diff run 2");
 	sh('git update-ref refs/heads/main $(git -c user.name=t -c user.email=t@t commit-tree "main^{tree}" -p main -m later)');
 	writeFileSync(join(root, "home/config.json"), JSON.stringify({ merge: { maxBehind: 0 } }));
 	const behind = gate("record --head HEAD");
@@ -116,9 +142,53 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(behind.code).toBe(1);
 	writeFileSync(join(root, "home/config.json"), "{}");
 
+	// A later delivery can split from the same decided plan. A change to its criteria breaks that binding.
+	const baselineBeforeSplit = sh("git rev-parse main").out.trim();
+	const splitDir = join(root, "split");
+	expect(sh(`git worktree add -q -b gh-10-split "${splitDir}" HEAD`).code).toBe(0);
+	const splitGate = (...args: string[]) => spawnSync(shepherd, ["gate", ...args], { cwd: splitDir, env, encoding: "utf8" });
+	expect(sh("git update-ref refs/heads/main HEAD").code).toBe(0);
+	expect(splitGate("proceed", "--split", "repo").status).toBe(0);
+	const changedPlan = join(splitDir, "docs/plans/abc-1-demo.md");
+	writeFileSync(changedPlan, readFileSync(changedPlan, "utf8").replace("hello <name>", "goodbye <name>"));
+	expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "change criteria"], { cwd: splitDir, env }).status).toBe(0);
+	const newBase = spawnSync("git", ["rev-parse", "HEAD"], { cwd: splitDir, encoding: "utf8" }).stdout.trim();
+
+	expect(sh(`git update-ref refs/heads/main ${newBase}`).code).toBe(0);
+	expect(splitGate("proceed", "--split", "repo").status).toBe(2);
+	expect(sh(`git update-ref refs/heads/main ${baselineBeforeSplit}`).code).toBe(0);
+
 	// A round the owner lets run without a seat says so in the record.
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive b").code).toBe(0);
-	expect(gate("record").out).toMatch(/Reviewers: .*diff run 4 a \(requested, via sh\) high \(waived: b\)/);
+	expect(gate("record").out).toMatch(/Reviewers: .*diff run 3 a \(requested, via sh\) high \(waived: b\)/);
 	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive gemini").out).toContain("--waive names a seat this round would seat: a, b");
+	expect(gate("clock gh-1-demo asked 1 scope").code).toBe(0);
+	expect(gate("clock gh-1-demo answered 1").code).toBe(0);
+	expect(gate("clock gh-1-demo pr-open 0").code).toBe(0);
+	expect(gate("cap-report").out).toContain("gh-1-demo");
 	expect(readFileSync(join(root, "home/history.jsonl"), "utf8").split("\n").filter(Boolean).length).toBeGreaterThan(5);
 }, 120_000);
+
+it("uses the remote default branch and prints a usable worktree command for a path with spaces", () => {
+	const checkout = join(root, "project with spaces");
+	mkdirSync(checkout);
+	const run = (command: string, args: string[]) => spawnSync(command, args, { cwd: checkout, env, encoding: "utf8" });
+	expect(run("git", ["init", "-q", "-b", "trunk"]).status).toBe(0);
+	expect(run("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "base"]).status).toBe(0);
+	run("git", ["remote", "add", "origin", checkout]);
+	run("git", ["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+	run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+	expect(run(shepherd, ["gate", "cap-report"]).stdout).not.toContain("gh-1-demo");
+	const output = run(shepherd, ["gate", "workspace", "gh-9-one"]);
+	expect(output.status).toBe(0);
+	const command = JSON.parse(output.stdout);
+	expect(command.baseRef).toBe("origin/trunk");
+	expect(run("sh", ["-c", command.create]).status).toBe(0);
+	mkdirSync(join(command.path, "app"));
+	writeFileSync(join(root, "home/config.json"), JSON.stringify({ workspace: { create: 'cd "{path}/app"' } }));
+	try {
+		const custom = JSON.parse(run(shepherd, ["gate", "workspace", "gh-9-one"]).stdout);
+		expect(run("sh", ["-c", custom.create]).status).toBe(0);
+	} finally { writeFileSync(join(root, "home/config.json"), "{}"); }
+	expect(run(shepherd, ["gate", "workspace", ".."]).status).toBe(2);
+});
