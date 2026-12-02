@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, type CapPacket } from "./cap-decision.ts";
+import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairProblem, type CapPacket } from "./cap-decision.ts";
 import { HOME, ignoreTmp, loadConfig, SKILL_DIR } from "./config.ts";
 import {
 	AXES,
@@ -83,7 +83,11 @@ function observe(delivery: string, row: object) {
 	appendFileSync(join(HOME, "history.jsonl"), JSON.stringify({ repo: REPO, worktree: delivery, start: Date.now(), ...row }) + "\n");
 }
 function refuse(why: string): never {
-	if (preflight) observe(basename(process.cwd()), { kind: "refusal", ...preflight });
+	if (preflight) {
+		const row = { kind: "refusal", ...preflight };
+		appendFileSync(receipts, JSON.stringify({ ...row, start: Date.now() }) + "\n");
+		observe(basename(process.cwd()), row);
+	}
 	console.error(`gate: refused: ${why}`);
 	process.exit(2);
 }
@@ -587,11 +591,48 @@ function reviewFindings(last: any) {
 	return findings;
 }
 
+// Route the latest unresolved failure from its worktree receipts. A refusal from an older run cannot permit a question.
+function reviewRoute(rows: any[], stage: Stage) {
+	const runs = capRuns(rows, stage, perStage(cfg.decision.after, stage));
+	if (!runs) return;
+	const index = rows.findLastIndex(r => r.kind === "gate" && r.stage === stage && r.run === runs.at(-1));
+	const later = rows.slice(index + 1);
+	if (later.some(r => r.kind === "decision" || (r.kind === "gate" && r.stage !== stage))) return;
+	const outcome = later.filter(r => (r.kind === "cap" || r.kind === "refusal") && r.stage === stage && r.run === runs.at(-1)).at(-1);
+	if (outcome?.kind === "cap") {
+		if (outcome.action === "owner") return { owner: true, next: `Ask the owner: ${outcome.reason}` };
+		return { owner: false, next: `Use the recorded ${outcome.action} decision with --cap-decision ${outcome.run}.` };
+	}
+	if (outcome && ["private-context", "product-choice", "missing-credential", "unreadable-review", "changed-promise", "changed-policy", "no-eligible-rounds"].includes(outcome.reason))
+		return { owner: true, next: `Ask the owner about the recorded reason: ${outcome.reason}.` };
+	return { owner: false, next: `Run gate.ts decide ${stage} on the reviewed tree, then submit the completed evidence with gate.ts decide ${stage} <local-file>.` };
+}
+
+function currentReviewRoute(rows: any[]) {
+	const last = rows.filter(r => r.kind === "gate").at(-1);
+	return last && reviewRoute(rows, last.stage);
+}
+
 function clockEvent([delivery, event, id, reason, ...extra]: string[]) {
 	if (!/^(?:gh|[a-z][a-z0-9]*)-\d+-[\w.-]+$/i.test(delivery ?? "") || !["asked", "answered", "paused", "resumed", "pr-open"].includes(event) ||
 		!/^\d{1,9}$/.test(id ?? "") || (event === "pr-open" && id !== "0") || extra.length ||
 		(event === "asked" ? !["scope", "repair", "permission", "other"].includes(reason) : reason !== undefined))
 		refuse("usage: clock <ticket-worktree> <asked|answered|paused|resumed|pr-open> <numeric id> [scope|repair|permission|other for asked]");
+	if (event === "asked" && reason === "repair") {
+		const worktrees = git(["worktree", "list", "--porcelain", "-z"]).split("\0")
+			.filter(field => field.startsWith("worktree ")).map(field => field.slice(9)).filter(path => basename(path) === delivery);
+		if (!worktrees.length && !currentReviewRoute(history().filter(r => r.repo === REPO && r.worktree === delivery))) {
+			observe(delivery, { kind: "clock", event, id, reason });
+			return;
+		}
+		if (worktrees.length !== 1) refuse("use the unique active ticket worktree name for a repair question");
+		if (basename(process.cwd()) !== delivery) {
+			const result = spawnSync(SELF[0], [...SELF.slice(1), "clock", delivery, event, id, reason], { cwd: worktrees[0], stdio: "inherit" });
+			process.exit(result.status ?? 2);
+		}
+		const route = currentReviewRoute(read());
+		if (route && !route.owner) refuse(route.next);
+	}
 	observe(delivery, { kind: "clock", event, id, reason });
 }
 
@@ -603,7 +644,7 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 		const seats = expectedSeats(cfg, stage, author);
 		return Array.isArray(seats) ? seats : undefined;
 	};
-	preflight = { stage, reason: "no-eligible-rounds" };
+	preflight = { stage, run: capRuns(rows, stage, perStage(cfg.decision.after, stage))?.at(-1), reason: "no-eligible-rounds" };
 	const last = capSource(rows, stage, expected, perStage(cfg.decision.after, stage));
 	if (!last) refuse("no current run of complete failed reviews under the same plan");
 	preflight.run = last.run;
@@ -646,11 +687,11 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	let packet: CapPacket;
 	try { packet = JSON.parse(readFileSync(file, "utf8")); } catch { return refuse("the decision packet must be a JSON object"); }
 	let options: ReturnType<typeof capOptions>;
-	try { options = capOptions(packet, findings, promise.text, stage, last.seats.some((s: any) => s.unverified) || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run)); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
+	try { options = capOptions(packet, findings, promise.text, stage, last.seats.some((s: any) => s.unverified) || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run), cfg.tmpDir); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
 	const items = Object.values(packet.findings);
 	if (Object.keys(options).length === 1) {
 		preflight.reason = items.some(i => i.kind === "private") ? "private-context" : items.some(i => i.kind === "owner") ? "product-choice" : "unchecked-repair";
-		return refuse(preflight.reason + "; ask the owner locally or supply corrected checks");
+		return refuse(preflight.reason === "unchecked-repair" ? repairProblem(packet.findings) ?? "Check the required repair before retrying." : preflight.reason + "; ask the owner locally");
 	}
 	preflight.reason = "stale-skill";
 	const skill = skillIdentity(args);
@@ -715,7 +756,7 @@ async function round(stage: string, file: string, args: string[]) {
 	if (args.includes("--more-rounds") && (!moreRounds || moreRounds.startsWith("--"))) refuse('--more-rounds needs the user\'s words: --more-rounds "<their words>"');
 	const capped = capRuns(read(), stage, perStage(cfg.decision.after, stage as Stage));
 	if (!moreRounds && capped && !args.includes("--cap-decision"))
-		refuse(`${stage} runs ${capped.join(" and ")} failed; run gate.ts decide on the reviewed tree or use the owner's explicit --more-rounds permission`);
+		refuse(`${stage} runs ${capped.join(" and ")} failed. ${reviewRoute(read(), stage)?.next ?? "Read the current plan decision."}`);
 	const skill = skillIdentity(args);
 	const base = forkPoint();
 	const tree = fingerprint();
@@ -731,7 +772,7 @@ async function round(stage: string, file: string, args: string[]) {
 		} else {
 			if (!path) refuse("supply --repair-checks with this completed local template:\n" + JSON.stringify({ run: failed.run, findings }, null, 2));
 			try {
-				proof = { run: failed.run, findings: ownerRepairProof(JSON.parse(readFileSync(path, "utf8")), failed.run, findings) };
+				proof = { run: failed.run, findings: ownerRepairProof(JSON.parse(readFileSync(path, "utf8")), failed.run, findings, cfg.tmpDir) };
 			} catch (e) { return refuse(e instanceof Error ? e.message : "cannot read local repair checks"); }
 		}
 	}
@@ -855,6 +896,10 @@ async function round(stage: string, file: string, args: string[]) {
 	if (changed || seated.some((s) => !s.verdict)) releaseCap();
 	if (stage === "diff" && pendingRule7(read())?.run === run) console.log(`gate: diff run ${run}, a delta round, failed; record the rule-7 decision (SKILL.md rule 7) before the next diff round`);
 	console.log(`gate: ${stage} run ${run}, tree ${tree.slice(0, 10)}`);
+	if (!changed && seated.some(s => s.verdict === "FAIL")) {
+		const route = reviewRoute(read(), stage);
+		if (route) console.log(`gate: ${route.next}`);
+	}
 	if (changed) {
 		console.error("gate: VOID, the worktree changed during the round; rerun it on a still tree");
 		process.exit(2);
@@ -1335,6 +1380,7 @@ function handoff(args: string[]) {
 		...["Rounds:", "Plan:", "Seats:", "Approved:"].map((label) => [`record's ${label} line`, state.find((l) => l.startsWith(label))] as const),
 	].flatMap(([name, value]) => (value ? [] : [name]));
 	if (missing.length) refuse(`the handoff lacks ${missing.join(", ")}`);
+	const route = currentReviewRoute(all);
 	console.log(
 		[
 			`Shepherd handoff for ${issue.identifier}`,
@@ -1348,7 +1394,8 @@ function handoff(args: string[]) {
 			`Open: ${open.length ? "" : "none"}`.trimEnd(),
 			...open,
 			`PR: ${pr ?? "none"}`,
-			`Next: ${next}`,
+			...(route ? [`Handoff note: ${next}`] : []),
+			`Next: ${route?.next ?? next}`,
 		].join("\n"),
 	);
 }

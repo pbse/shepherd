@@ -1,5 +1,7 @@
 // The decision after failed review rounds (SKILL.md rule 8): which actions the evidence allows, and the decider's pick
 // among them. The decider is a decision service (TypeSafe or OpenAI Decisions) or a command; "owner" never reaches here.
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { readKey } from "./config.ts";
 import type { Stage } from "./roster.ts";
@@ -14,12 +16,29 @@ const actions = {
 const handoffKinds = ["diff-proof", "test", "fixture", "existing-query"];
 const kinds = ["repair", ...handoffKinds, "optional", "owner", "private"];
 const short = (s: unknown) => typeof s === "string" && !!s.trim() && s.length <= 1600;
-type Example = { input: string; expected: string; observed: string };
+type Example = { input: string; expected: string; observed?: string; result?: { file: string; path: string[] } };
 type Checks = { reference: string; original: Example; neighbor: Example };
 type Finding = { issue: string; kind: string; evidence: string; next: string; checks?: Checks; smallerChecks?: Checks };
-function checked(pair?: Checks) {
-	return !!pair && short(pair.reference) && [pair.original, pair.neighbor].every(c => c && short(c.input) && short(c.expected) && c.observed === c.expected)
-		&& pair.original.input.trim() !== pair.neighbor.input.trim();
+function checkProblem(pair?: Checks): string | undefined {
+	if (!pair || !short(pair.reference)) return "supply the local check reference";
+	for (const which of ["original", "neighbor"] as const) {
+		const sample = pair[which];
+		if (!sample || !short(sample.input)) return `${which}: supply the input`;
+		if (!short(sample.expected)) return `${which}: supply the expected result`;
+		if (!short(sample.observed)) return `${which}: supply the observed result from the check`;
+		if (sample.observed !== sample.expected)
+			return `${which}: expected ${JSON.stringify(sample.expected)}, observed ${JSON.stringify(sample.observed)}`;
+	}
+	if (pair.original.input.trim() === pair.neighbor.input.trim()) return "neighbor: use a different input";
+}
+const checked = (pair?: Checks) => !checkProblem(pair);
+
+export function repairProblem(findings: CapPacket["findings"]) {
+	for (const [id, item] of Object.entries(findings)) {
+		if (item.kind === "optional") continue;
+		const why = checkProblem(item.checks);
+		if (why) return `${id} ${why}. Read or rerun the source check and record its actual result before retrying.`;
+	}
 }
 function sameCases(a: Checks, b: Checks) {
 	return (["original", "neighbor"] as const).every(k => a[k].input === b[k].input && a[k].expected === b[k].expected);
@@ -30,6 +49,44 @@ export type CapPacket = {
 	smallerFix?: string;
 	findings: Record<string, Finding>;
 };
+
+// A replay check reads its actual string from a JSON artifact under the delivery's scratch directory.
+function readResults(findings: CapPacket["findings"], directory = ".shepherd/tmp") {
+	const files = new Map<string, unknown>();
+	for (const [id, finding] of Object.entries(findings)) {
+		if (finding.kind === "optional") continue;
+		for (const key of ["checks", "smallerChecks"] as const) {
+			const pair = finding[key];
+			for (const which of ["original", "neighbor"] as const) {
+				const sample = pair?.[which];
+				if (!sample || sample.result === undefined) continue;
+				try {
+					const source = sample.result;
+					if (!source || !short(source.file) || !source.file.endsWith(".json") || !Array.isArray(source.path)
+						|| !source.path.length || !source.path.every(short)) throw new Error();
+					const root = realpathSync(directory);
+					const file = realpathSync(resolve(root, source.file));
+					if (!file.startsWith(root + sep)) throw new Error();
+					if (!files.has(file)) {
+						const stat = statSync(file);
+						if (!stat.isFile() || stat.size > 4 * 1024 * 1024) throw new Error();
+						files.set(file, JSON.parse(readFileSync(file, "utf8")));
+					}
+					let value = files.get(file);
+					for (const key of source.path) {
+						if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) throw new Error();
+						value = (value as Record<string, unknown>)[key];
+					}
+					if (typeof value !== "string" || !short(value)) throw new Error();
+					sample.observed = value;
+				} catch {
+					if (key === "smallerChecks") { delete finding.smallerChecks; break; }
+					throw new Error(`${id} ${which}: cannot read the result. Check the scratch JSON file and its path to a short string, or rerun the source check.`);
+				}
+			}
+		}
+	}
+}
 
 function matchFindings(findings: CapPacket["findings"], reviewed: CapPacket["findings"]) {
 	const keys = Object.keys(findings);
@@ -45,17 +102,18 @@ function matchFindings(findings: CapPacket["findings"], reviewed: CapPacket["fin
 	}
 }
 
-export function ownerRepairProof(proof: { run: number; findings: CapPacket["findings"] }, run: number, reviewed: CapPacket["findings"]) {
+export function ownerRepairProof(proof: { run: number; findings: CapPacket["findings"] }, run: number, reviewed: CapPacket["findings"], directory = ".shepherd/tmp") {
 	if (!proof || proof.run !== run || !proof.findings) throw new Error("Supply local repair checks for the latest failed round.");
 	matchFindings(proof.findings, reviewed);
-	if (Object.values(proof.findings).some(i => i.kind !== "optional" && !checked(i.checks)))
-		throw new Error("Check the original and neighboring case for each remaining finding.");
+	readResults(proof.findings, directory);
+	const why = repairProblem(proof.findings);
+	if (why) throw new Error(why);
 	return proof.findings;
 }
 
 export type CapOptions = Partial<typeof actions>;
 
-export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean): Partial<typeof actions> {
+export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean, directory = ".shepherd/tmp"): Partial<typeof actions> {
 	if (!packet?.promise || !short(packet.previous) || !packet.findings || typeof packet.findings !== "object" ||
 		(packet.smallerFix !== undefined && !short(packet.smallerFix)) || Object.keys(packet).some((k) => !["promise", "previous", "findings", "smallerFix"].includes(k)))
 		throw new Error("Give the promise, what the last repair changed, and the evidence for each finding.");
@@ -65,6 +123,7 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 	if (items.some(i => i.kind === "owner" || i.kind === "private")) return { owner: actions.owner };
 	if (stage === "plan" && !noImplement && items.every(i => handoffKinds.includes(i.kind)))
 		return { implement: actions.implement, owner: actions.owner };
+	readResults(packet.findings, directory);
 	const required = items.filter(i => i.kind !== "optional");
 	if (!required.every(i => checked(i.checks))) return { owner: actions.owner };
 	return {
