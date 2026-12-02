@@ -597,7 +597,7 @@ function reviewRoute(rows: any[], stage: Stage) {
 	if (!runs) return;
 	const index = rows.findLastIndex(r => r.kind === "gate" && r.stage === stage && r.run === runs.at(-1));
 	const later = rows.slice(index + 1);
-	if (later.some(r => r.kind === "decision" || (r.kind === "gate" && r.stage !== stage))) return;
+	if (later.some(r => r.kind === "decision" || (r.kind === "gate" && r.stage !== stage && countsForRoute(r)))) return;
 	const outcome = later.filter(r => (r.kind === "cap" || r.kind === "refusal") && r.stage === stage && r.run === runs.at(-1)).at(-1);
 	if (outcome?.kind === "cap") {
 		if (outcome.action === "owner") return { owner: true, next: `Ask the owner: ${outcome.reason}` };
@@ -608,8 +608,9 @@ function reviewRoute(rows: any[], stage: Stage) {
 	return { owner: false, next: `Run gate.ts decide ${stage} on the reviewed tree, then submit the completed evidence with gate.ts decide ${stage} <local-file>.` };
 }
 
+const countsForRoute = (r: any) => r.kind === "gate" && (failedAnyway(r) || countedRounds([r], r.stage).length > 0);
 function currentReviewRoute(rows: any[]) {
-	const last = rows.filter(r => r.kind === "gate").at(-1);
+	const last = rows.findLast(countsForRoute);
 	return last && reviewRoute(rows, last.stage);
 }
 
@@ -651,7 +652,12 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	preflight.reason = "changed-policy";
 	if (last.policy !== POLICY.hash) return refuse("review policy changed; ask the owner");
 	const prior = rows.find((r) => r.kind === "cap" && r.stage === stage && r.run === last.run);
-	if (prior) { console.log(capLine(prior)); return; }
+	if (prior) {
+		console.log(capLine(prior));
+		const route = reviewRoute(rows, stage);
+		if (route) console.log(`Next: ${route.next}`);
+		return;
+	}
 	const model = deciderName(cfg.decision.by);
 	const ceiling = perStage(cfg.decision.ceiling, stage);
 	const reviews = countedRounds(rows, stage).length;
@@ -730,11 +736,18 @@ function authorizedCap(stage: Stage, args: string[], tree: string, base: string,
 	};
 	const source = capSource(rows, stage, expected, perStage(cfg.decision.after, stage));
 	const decision = rows.find((r) => r.kind === "cap" && r.stage === stage && r.run === source?.run);
-	if (!source || countedRounds(rows, stage).length >= perStage(cfg.decision.ceiling, stage) || !cfg.decision.stages.includes(stage) || !decision || decision.source !== "model" ||
-		String(source.run) !== flag(args, "--cap-decision") || source.tree !== decision.tree || base !== decision.base ||
-		source.decision !== decision.planDecision || decision.model !== deciderName(cfg.decision.by) || decision.policy !== POLICY.hash || JSON.stringify(decision.skill.ran) !== JSON.stringify(policy) ||
-		!(implement ? ["implement"] : ["review", "narrow", "followup"]).includes(decision.action)) refuse("no matching decision for this step; ask the owner");
+	if (!source || !decision || decision.source !== "model" || String(source.run) !== flag(args, "--cap-decision") ||
+		!(implement ? ["implement"] : ["review", "narrow", "followup"]).includes(decision.action))
+		refuse(reviewRoute(rows, stage)?.next ?? "No matching decision for this step.");
+	preflight = { stage, run: source.run, reason: "changed-policy" };
+	if (!implement && flag(args, "--author") !== source.author) refuse("the author changed; ask the owner");
+	if (implement && planRounds(rows).at(-1)?.run !== source.run) refuse("a later plan review followed this decision; ask the owner");
+	if (countedRounds(rows, stage).length >= perStage(cfg.decision.ceiling, stage) || !cfg.decision.stages.includes(stage) || decision.policy !== POLICY.hash || source.tree !== decision.tree || base !== decision.base ||
+		source.decision !== decision.planDecision || decision.model !== deciderName(cfg.decision.by) || JSON.stringify(decision.skill.ran) !== JSON.stringify(policy))
+		refuse("the review settings or base changed; ask the owner");
+	preflight.reason = "changed-promise";
 	if (planCriteria(base, tree, rows).hash !== decision.criteria) refuse("the promised outcomes changed; ask the owner");
+	preflight = undefined;
 	return decision;
 }
 
@@ -777,7 +790,6 @@ async function round(stage: string, file: string, args: string[]) {
 		}
 	}
 	const cap = authorizedCap(stage as Stage, args, tree, base, false, skill.ran);
-	if (cap && read().find((r) => r.kind === "gate" && r.stage === stage && r.run === cap.run)?.author !== author) refuse("the author changed; ask the owner");
 	// Deferred work is linked to another ticket: a Linear or GitHub issue URL that is not this worktree's own.
 	const url = manifest.match(/^Cap follow-up: (\S+)$/m)?.[1] ?? "";
 	const linked =
@@ -991,14 +1003,14 @@ function proceed(args: string[]) {
 	if (fingerprint() !== round.tree) refuse(`the worktree changed after plan run ${round.run}; send the change to the seats as a delta (SKILL.md rule 8)`);
 	if (round.policy !== POLICY.hash) refuse(`the settings changed since plan run ${round.run} (policy ${round.policy ?? "unrecorded"}, now ${POLICY.hash}); run the round again under them`);
 	const cap = args.includes("--cap-decision") && authorizedCap("plan", args, round.tree, forkPoint(), true, skillIdentity(args).ran);
-	if (cap && round.run !== cap.run) refuse(`plan run ${round.run} followed the decided run ${cap.run}; ask the owner`);
 	for (const s of round.seats) {
 		console.log(`${s.seat.padEnd(8)} ${s.card ? `${s.card.total}/40, ${s.card.blocking} blocking` : "no scorecard"} ${s.attempts?.at(-1)?.review ?? ""}`);
 		if (s.unverified) console.log(`  could not verify: ${s.unverified.replace(/\s*\n\s*/g, " ")}`);
 	}
 	const open = planGaps(round.seats, expectedFor("plan", round.author), cfg.plan.bar);
 	if (open.length && !words && !cap) {
-		console.error(`Plan: run ${round.run} is under the bar: ${open.join("; ")}. Send the seats a delta, or ask the owner (SKILL.md rule 8) and pass --override "<their words>"`);
+		const next = reviewRoute(read(), "plan")?.next ?? 'Send the seats a delta, or use the owner’s explicit --override permission.';
+		console.error(`Plan: run ${round.run} is under the bar: ${open.join("; ")}. ${next}`);
 		process.exit(1);
 	}
 	if (!open.length && !limits && round.seats.some((s: { unverified?: string }) => s.unverified)) {
@@ -1395,7 +1407,7 @@ function handoff(args: string[]) {
 			...open,
 			`PR: ${pr ?? "none"}`,
 			...(route ? [`Handoff note: ${next}`] : []),
-			`Next: ${route?.next ?? next}`,
+			`Next: ${route ? "Follow the owner's explicit instructions and standing permissions first. Use this route only when neither applies. " + route.next : next}`,
 		].join("\n"),
 	);
 }

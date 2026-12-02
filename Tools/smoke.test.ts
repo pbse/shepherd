@@ -80,6 +80,10 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(failed.code).toBe(0);
 	expect(failed.out).toContain("decide diff");
 	expect(gate("clock gh-1-demo asked 10 repair").code).toBe(2);
+	writeFileSync(join(repo, ".shepherd/tmp/issue.json"), JSON.stringify({ identifier: "gh-1", description: "Fix greeting", state: { name: "In progress" } }));
+	const handoff = gate('handoff --issue .shepherd/tmp/issue.json --next "The owner said to wait until tomorrow."');
+	expect(handoff.out).toContain("Handoff note: The owner said to wait until tomorrow.");
+	expect(handoff.out).toMatch(/Next: Follow the owner's explicit instructions and standing permissions first\. Use this route only when neither applies\. Run gate\.ts decide diff/);
 	const other = join(root, "operator checkout");
 	expect(sh(`git worktree add -q -b operator "${other}" main`).code).toBe(0);
 	const askFromOther = (id: string, reason: string) => spawnSync(shepherd, ["gate", "clock", "gh-1-demo", "asked", id, reason], { cwd: other, env, encoding: "utf8" });
@@ -124,6 +128,8 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 1, command:sh (model), review: the repair was checked on the failing input");
 
 	expect(askFromOther("22", "repair").stderr).toContain("--cap-decision 1");
+	expect(gate("diff .shepherd/tmp/m.md --author codex --stale-ok --cap-decision 1").out).toContain("the author changed");
+	expect(askFromOther("23", "repair").status).toBe(0);
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain("local-evidence-marker");
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain(template.promise);
 
@@ -230,8 +236,12 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(second.stdout).toContain("decide plan");
 	expect(gate(`clock ${delivery} asked 15 repair`).out).toContain("decide plan");
 	expect(gate(`clock ${delivery} asked 16 scope`).code).toBe(0);
+	const advance = spawnSync(shepherd, ["gate", "proceed"], { cwd: work, env, encoding: "utf8" });
+	expect(advance.stderr).toContain("decide plan");
 	const meta = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: work, encoding: "utf8" }).stdout.trim();
 	const receipt = join(meta, "shepherd/receipts.jsonl");
+	appendFileSync(receipt, JSON.stringify({ kind: "gate", stage: "diff", run: 1, void: true, seats: [] }) + "\n");
+	expect(gate(`clock ${delivery} asked 19 repair`).code).toBe(2);
 	const referral = { kind: "cap", action: "owner", reason: "configured owner", stage: "plan" };
 	appendFileSync(receipt, JSON.stringify({ ...referral, run: 1 }) + "\n");
 	expect(gate(`clock ${delivery} asked 17 repair`).code).toBe(2);
