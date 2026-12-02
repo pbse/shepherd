@@ -1395,7 +1395,7 @@ function handoff(args: string[]) {
 			...open,
 			`PR: ${pr ?? "none"}`,
 			...(route ? [`Handoff note: ${next}`] : []),
-			`Next: ${route?.next ?? next}`,
+			`Next: ${route ? "Follow the owner's explicit instructions and standing permissions first. Use this route only when neither applies. " + route.next : next}`,
 		].join("\n"),
 	);
 }

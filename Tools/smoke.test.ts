@@ -80,6 +80,10 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(failed.code).toBe(0);
 	expect(failed.out).toContain("decide diff");
 	expect(gate("clock gh-1-demo asked 10 repair").code).toBe(2);
+	writeFileSync(join(repo, ".shepherd/tmp/issue.json"), JSON.stringify({ identifier: "gh-1", description: "Fix greeting", state: { name: "In progress" } }));
+	const handoff = gate('handoff --issue .shepherd/tmp/issue.json --next "The owner said to wait until tomorrow."');
+	expect(handoff.out).toContain("Handoff note: The owner said to wait until tomorrow.");
+	expect(handoff.out).toMatch(/Next: Follow the owner's explicit instructions and standing permissions first\. Use this route only when neither applies\. Run gate\.ts decide diff/);
 	const other = join(root, "operator checkout");
 	expect(sh(`git worktree add -q -b operator "${other}" main`).code).toBe(0);
 	const askFromOther = (id: string, reason: string) => spawnSync(shepherd, ["gate", "clock", "gh-1-demo", "asked", id, reason], { cwd: other, env, encoding: "utf8" });
