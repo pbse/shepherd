@@ -234,8 +234,12 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(second.stdout).toContain("decide plan");
 	expect(gate(`clock ${delivery} asked 15 repair`).out).toContain("decide plan");
 	expect(gate(`clock ${delivery} asked 16 scope`).code).toBe(0);
+	const advance = spawnSync(shepherd, ["gate", "proceed"], { cwd: work, env, encoding: "utf8" });
+	expect(advance.stderr).toContain("decide plan");
 	const meta = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: work, encoding: "utf8" }).stdout.trim();
 	const receipt = join(meta, "shepherd/receipts.jsonl");
+	appendFileSync(receipt, JSON.stringify({ kind: "gate", stage: "diff", run: 1, void: true, seats: [] }) + "\n");
+	expect(gate(`clock ${delivery} asked 19 repair`).code).toBe(2);
 	const referral = { kind: "cap", action: "owner", reason: "configured owner", stage: "plan" };
 	appendFileSync(receipt, JSON.stringify({ ...referral, run: 1 }) + "\n");
 	expect(gate(`clock ${delivery} asked 17 repair`).code).toBe(2);
