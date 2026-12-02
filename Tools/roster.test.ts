@@ -634,7 +634,7 @@ describe("the round cap", () => {
 		const options = () => Object.keys(capOptions(packet, packet.findings, packet.promise, "diff", false));
 		expect(options()).toEqual(["owner"]);
 		const ownerProof = () => ownerRepairProof({ run: 2, findings: packet.findings }, 2, packet.findings);
-		expect(ownerProof).toThrow(/original and neighboring/);
+		expect(ownerProof).toThrow(/a neighbor: expected "zero", observed "three"/);
 		expect(() => ownerRepairProof({ run: 1, findings: packet.findings }, 2, packet.findings)).toThrow(/latest/);
 		neighbor.observed = "zero";
 		expect(ownerProof()).toBe(packet.findings);

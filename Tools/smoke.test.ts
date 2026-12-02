@@ -2,13 +2,13 @@
 // Plan round, proceed, a failed diff round, the decision, the round it buys, precheck and the approval.
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const tools = import.meta.dir;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "shepherd-smoke-")));
-const repo = join(root, "repo");
+const repo = join(root, "gh-1-demo");
 const fake = join(root, "fake");
 const env = { ...process.env, PATH: fake + ":" + process.env.PATH, SHEPHERD_HOME: join(root, "home"), FAKE: fake };
 const sh = (command: string) => {
@@ -46,7 +46,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	const roster = gate("roster --stale-ok");
 	expect(roster.out).toContain("plan bar 38/40");
 	expect(roster.out).toContain("base main;");
-	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "repo-worktrees/ABC-2-next"), create: `git worktree add -b ABC-2-next ${join(root, "repo-worktrees/ABC-2-next")} main` });
+	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "gh-1-demo-worktrees/ABC-2-next"), create: `git worktree add -b ABC-2-next ${join(root, "gh-1-demo-worktrees/ABC-2-next")} main` });
 	expect(roster.out).toMatch(/plan\s+a\s+command\s+a high, 1m/);
 	expect(roster.out).toContain("decision: command:sh after 2/1 failed rounds");
 	sh("git checkout -q shepherd.config.json");
@@ -76,7 +76,15 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	sh("git add -A");
 	seat("a", FAIL);
 	seat("b", PASS);
-	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok").code).toBe(0);
+	const failed = gate("diff .shepherd/tmp/m.md --author claude --stale-ok");
+	expect(failed.code).toBe(0);
+	expect(failed.out).toContain("decide diff");
+	expect(gate("clock gh-1-demo asked 10 repair").code).toBe(2);
+	const other = join(root, "operator checkout");
+	expect(sh(`git worktree add -q -b operator "${other}" main`).code).toBe(0);
+	const askFromOther = (id: string, reason: string) => spawnSync(shepherd, ["gate", "clock", "gh-1-demo", "asked", id, reason], { cwd: other, env, encoding: "utf8" });
+	expect(askFromOther("20", "repair").status).toBe(2);
+	expect(askFromOther("21", "permission").status).toBe(0);
 	const capped = gate("diff .shepherd/tmp/m.md --author claude --stale-ok");
 	expect(capped.code).toBe(2);
 	expect(capped.out).toContain("diff runs 1 failed");
@@ -91,18 +99,31 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	const original = { input: "one name", expected: "hello Ada", observed: "hello Ada" };
 	const neighbor = { input: "another name", expected: "hello Lin", observed: "wrong name" };
 	const finding = template.findings["a 1"];
+	const resultFile = join(repo, ".shepherd/tmp/result.json");
+	const saveResult = (name: string) => writeFileSync(resultFile, JSON.stringify({ greeting: name }));
+	saveResult("wrong name");
 	finding.kind = "private";
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("private-context");
 	expect(existsSync(join(fake, "decision-input"))).toBe(false);
+	expect(askFromOther("11", "repair").status).toBe(0);
 	finding.kind = "repair";
-	finding.checks = { reference: "local-evidence-marker", original, neighbor };
+	finding.checks = { reference: "local-evidence-marker", original, neighbor: { ...neighbor, observed: neighbor.expected, result: { file: "result.json", path: ["greeting"] } } };
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
-	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").code).toBe(2);
-	neighbor.observed = neighbor.expected;
+	const mismatch = gate("decide diff .shepherd/tmp/cap.json --stale-ok");
+	expect(mismatch.code).toBe(2);
+	expect(mismatch.out).toContain('a 1 neighbor: expected "hello Lin", observed "wrong name"');
+	expect(gate("clock gh-1-demo asked 12 repair").code).toBe(2);
+	expect(gate("clock ABC-99-pickup asked 1 repair").code).toBe(0);
+	expect(readFileSync(join(root, "home/history.jsonl"), "utf8")).not.toContain("wrong name");
+	// Re-read the result emitted by a separate repair probe. The reviewed tree stays fixed.
+	const probe = join(fake, "greet-probe.cjs");
+	writeFileSync(probe, 'console.log("hello " + process.argv[2])');
+	saveResult(spawnSync(process.execPath, [probe, "Lin"], { encoding: "utf8" }).stdout.trim());
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 1, command:sh (model), review: the repair was checked on the failing input");
 
+	expect(askFromOther("22", "repair").stderr).toContain("--cap-decision 1");
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain("local-evidence-marker");
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain(template.promise);
 
@@ -148,14 +169,14 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(sh(`git worktree add -q -b gh-10-split "${splitDir}" HEAD`).code).toBe(0);
 	const splitGate = (...args: string[]) => spawnSync(shepherd, ["gate", ...args], { cwd: splitDir, env, encoding: "utf8" });
 	expect(sh("git update-ref refs/heads/main HEAD").code).toBe(0);
-	expect(splitGate("proceed", "--split", "repo").status).toBe(0);
+	expect(splitGate("proceed", "--split", "gh-1-demo").status).toBe(0);
 	const changedPlan = join(splitDir, "docs/plans/abc-1-demo.md");
 	writeFileSync(changedPlan, readFileSync(changedPlan, "utf8").replace("hello <name>", "goodbye <name>"));
 	expect(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "change criteria"], { cwd: splitDir, env }).status).toBe(0);
 	const newBase = spawnSync("git", ["rev-parse", "HEAD"], { cwd: splitDir, encoding: "utf8" }).stdout.trim();
 
 	expect(sh(`git update-ref refs/heads/main ${newBase}`).code).toBe(0);
-	expect(splitGate("proceed", "--split", "repo").status).toBe(2);
+	expect(splitGate("proceed", "--split", "gh-1-demo").status).toBe(2);
 	expect(sh(`git update-ref refs/heads/main ${baselineBeforeSplit}`).code).toBe(0);
 
 	// A round the owner lets run without a seat says so in the record.
@@ -192,3 +213,28 @@ it("uses the remote default branch and prints a usable worktree command for a pa
 	} finally { writeFileSync(join(root, "home/config.json"), "{}"); }
 	expect(run(shepherd, ["gate", "workspace", ".."]).status).toBe(2);
 });
+
+it("routes a capped plan from the main checkout until the current run has an owner referral", () => {
+	const delivery = "gh-27-plan";
+	const work = join(root, delivery);
+	expect(sh(`git worktree add -q -b ${delivery} "${work}" main`).code).toBe(0);
+	mkdirSync(join(work, ".shepherd/tmp"), { recursive: true });
+	writeFileSync(join(work, ".shepherd/tmp/plan.md"), "Review the greeting plan.");
+	const failedPlan = PLAN_PASS.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: misses the caller\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL");
+	seat("a", failedPlan);
+	seat("b", PLAN_PASS);
+	const review = () => spawnSync(shepherd, ["gate", "plan", ".shepherd/tmp/plan.md", "--author", "claude", "--stale-ok"], { cwd: work, env, encoding: "utf8" });
+	expect(review().status).toBe(0);
+	const second = review();
+	expect(second.status).toBe(0);
+	expect(second.stdout).toContain("decide plan");
+	expect(gate(`clock ${delivery} asked 15 repair`).out).toContain("decide plan");
+	expect(gate(`clock ${delivery} asked 16 scope`).code).toBe(0);
+	const meta = spawnSync("git", ["rev-parse", "--absolute-git-dir"], { cwd: work, encoding: "utf8" }).stdout.trim();
+	const receipt = join(meta, "shepherd/receipts.jsonl");
+	const referral = { kind: "cap", action: "owner", reason: "configured owner", stage: "plan" };
+	appendFileSync(receipt, JSON.stringify({ ...referral, run: 1 }) + "\n");
+	expect(gate(`clock ${delivery} asked 17 repair`).code).toBe(2);
+	appendFileSync(receipt, JSON.stringify({ ...referral, run: 2 }) + "\n");
+	expect(gate(`clock ${delivery} asked 18 repair`).code).toBe(0);
+}, 120_000);
