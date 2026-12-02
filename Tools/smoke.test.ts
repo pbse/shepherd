@@ -128,6 +128,8 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 1, command:sh (model), review: the repair was checked on the failing input");
 
 	expect(askFromOther("22", "repair").stderr).toContain("--cap-decision 1");
+	expect(gate("diff .shepherd/tmp/m.md --author codex --stale-ok --cap-decision 1").out).toContain("the author changed");
+	expect(askFromOther("23", "repair").status).toBe(0);
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain("local-evidence-marker");
 	expect(readFileSync(join(fake, "decision-input"), "utf8")).not.toContain(template.promise);
 

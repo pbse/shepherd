@@ -740,6 +740,8 @@ function authorizedCap(stage: Stage, args: string[], tree: string, base: string,
 		!(implement ? ["implement"] : ["review", "narrow", "followup"]).includes(decision.action))
 		refuse(reviewRoute(rows, stage)?.next ?? "No matching decision for this step.");
 	preflight = { stage, run: source.run, reason: "changed-policy" };
+	if (!implement && flag(args, "--author") !== source.author) refuse("the author changed; ask the owner");
+	if (implement && planRounds(rows).at(-1)?.run !== source.run) refuse("a later plan review followed this decision; ask the owner");
 	if (countedRounds(rows, stage).length >= perStage(cfg.decision.ceiling, stage) || !cfg.decision.stages.includes(stage) || decision.policy !== POLICY.hash || source.tree !== decision.tree || base !== decision.base ||
 		source.decision !== decision.planDecision || decision.model !== deciderName(cfg.decision.by) || JSON.stringify(decision.skill.ran) !== JSON.stringify(policy))
 		refuse("the review settings or base changed; ask the owner");
@@ -788,7 +790,6 @@ async function round(stage: string, file: string, args: string[]) {
 		}
 	}
 	const cap = authorizedCap(stage as Stage, args, tree, base, false, skill.ran);
-	if (cap && read().find((r) => r.kind === "gate" && r.stage === stage && r.run === cap.run)?.author !== author) refuse("the author changed; ask the owner");
 	// Deferred work is linked to another ticket: a Linear or GitHub issue URL that is not this worktree's own.
 	const url = manifest.match(/^Cap follow-up: (\S+)$/m)?.[1] ?? "";
 	const linked =
@@ -1002,7 +1003,6 @@ function proceed(args: string[]) {
 	if (fingerprint() !== round.tree) refuse(`the worktree changed after plan run ${round.run}; send the change to the seats as a delta (SKILL.md rule 8)`);
 	if (round.policy !== POLICY.hash) refuse(`the settings changed since plan run ${round.run} (policy ${round.policy ?? "unrecorded"}, now ${POLICY.hash}); run the round again under them`);
 	const cap = args.includes("--cap-decision") && authorizedCap("plan", args, round.tree, forkPoint(), true, skillIdentity(args).ran);
-	if (cap && round.run !== cap.run) refuse(`plan run ${round.run} followed the decided run ${cap.run}; ask the owner`);
 	for (const s of round.seats) {
 		console.log(`${s.seat.padEnd(8)} ${s.card ? `${s.card.total}/40, ${s.card.blocking} blocking` : "no scorecard"} ${s.attempts?.at(-1)?.review ?? ""}`);
 		if (s.unverified) console.log(`  could not verify: ${s.unverified.replace(/\s*\n\s*/g, " ")}`);
