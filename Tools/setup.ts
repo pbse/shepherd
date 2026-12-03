@@ -2,10 +2,13 @@
 //   shepherd doctor            what this machine and repository have, what is missing, and how to fix it
 //   shepherd init [--force]    write the detected machine settings for repositories without a team file
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { HOME, loadConfig, mainCheckout, readKey, SKILL_DIR } from "./config.ts";
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+import { decisionKey, decisionKeyName } from "./cap-decision.ts";
+import { HOME, loadConfig, readKey, SKILL_DIR } from "./config.ts";
 import { expectedSeats, loadSettings, type Settings } from "./roster.ts";
 
 const has = (command: string) => !!command && spawnSync("sh", ["-c", 'command -v "$0"', command], { stdio: "ignore" }).status === 0;
@@ -17,34 +20,157 @@ const ponytail = () => existsSync(join(homedir(), ".claude/plugins/cache/ponytai
 const defaults = (): Settings => loadSettings(JSON.parse(readFileSync(join(SKILL_DIR, "shepherd.defaults.json"), "utf8")));
 const [verb, ...rest] = process.argv.slice(2);
 
-if (verb === "init") {
-	// Machine suggestions are used only when the target repository has no team configuration.
-	const file = join(HOME, "machine.json");
-	if (existsSync(file) && !rest.includes("--force")) {
-		console.error(`shepherd: ${file} exists. Pass --force to refresh machine detection.`);
-		process.exit(1);
+function githubIssues() {
+	const view = spawnSync("gh", ["repo", "view", "--json", "hasIssuesEnabled", "--jq", ".hasIssuesEnabled"], { encoding: "utf8", timeout: 10_000 });
+	return view.status === 0 && view.stdout.trim() === "true";
+}
+
+async function ask(question: string, unattended: string) {
+	if (!process.stdin.isTTY || !process.stderr.isTTY) throw new Error(`${question}\n${unattended}`);
+	const input = createInterface({ input: process.stdin, output: process.stderr });
+	try {
+		process.stderr.write(question + " ");
+		for await (const line of input) {
+			if (line.trim()) return line.trim();
+			break;
+		}
+	} finally {
+		input.close();
 	}
-	const base = defaults();
+	throw new Error("Setup stopped before saving. Run shepherd init to resume.");
+}
+
+async function init(args: string[]) {
+	const { values: flags } = parseArgs({ args, options: {
+		force: { type: "boolean" }, author: { type: "string" }, decider: { type: "string" }, "decider-command": { type: "string" },
+		"key-file": { type: "string" }, tracker: { type: "string" }, "accept-reviewers": { type: "boolean" },
+	} });
+	const file = join(HOME, "machine.json");
+	const personalFile = join(HOME, "config.json");
+	const cwd = process.cwd();
+	const inputPath = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(cwd, path);
+	if (flags.decider && flags["decider-command"]) throw new Error("Choose one of --decider or --decider-command.");
+	const requestedBy = flags["decider-command"] ? { command: [flags["decider-command"]] } : flags.decider === "jev" ? defaults().decision.by : flags.decider;
+	const requestedFile = flags["key-file"] && inputPath(flags["key-file"]);
+	const keep = async (config: Settings, source: string) => {
+		if ((requestedBy && JSON.stringify(requestedBy) !== JSON.stringify(config.decision.by)) ||
+			(requestedFile && requestedFile !== config.decision.keyFile) || (flags.tracker && flags.tracker !== config.tracker.kind))
+			throw new Error(`Those choices differ from the ${source} settings. Update the source or use --force to refresh a machine profile.`);
+		await checkExisting(config);
+		console.log(`Keeping ${source} settings. Run shepherd doctor in your target repository.`);
+	};
+	const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
+	const committed = top.status === 0 && ok("git", "rev-parse", "--verify", "HEAD");
+	if (committed) {
+		process.chdir(top.stdout.trim());
+		const team = loadConfig({ skipMachine: true });
+		if (team.teamFile) {
+			await keep(team.config, "team and personal");
+			return;
+		}
+	}
+	if (existsSync(file) && !flags.force) {
+		const layers = [file, personalFile].filter(existsSync).map(path => JSON.parse(readFileSync(path, "utf8")));
+		await keep(loadSettings(defaults(), ...layers), "machine and personal");
+		return;
+	}
+	const personal = existsSync(personalFile) ? JSON.parse(readFileSync(personalFile, "utf8")) : {};
+	const base = loadSettings(defaults(), personal);
 	const config: Record<string, any> = {};
 	const installed = Object.keys(base.authors).filter(has);
-	const authors = installed.length ? installed : Object.keys(base.authors);
+	let authors = flags.author ? [flags.author] : installed.length ? installed : Object.keys(base.authors);
+	if (authors.some(name => !Object.hasOwn(base.authors, name))) throw new Error(`Choose a configured author: ${Object.keys(base.authors).join(", ")}`);
+	const canReview = (author: string) => (["plan", "diff"] as const).every(stage => Object.values(base[stage].seats)
+		.some(seat => seat.family !== base.authors[author] && usable(seat.runner, seat.command)));
+	const possible = Object.keys(base.authors).filter(canReview);
+	if (!flags.author && possible.length && !authors.every(canReview)) {
+		const author = await ask(`Which agent will write the code? These authors have an independent reviewer available: ${possible.join(", ")}.`, "Run shepherd init --author NAME for your desktop agent.");
+		if (!possible.includes(author)) throw new Error("The selected author needs an installed reviewer from another family.");
+		authors = [author];
+	}
+	const reductions: string[] = [];
 	for (const stage of ["plan", "diff"] as const) {
+		// A personal roster is policy, just like a team roster. doctor checks the selected seats.
+		if (["count", "seats", "order"].some(k => Object.hasOwn(personal[stage] ?? {}, k))) continue;
 		const seats = Object.entries(base[stage].seats);
 		const kept = seats.filter(([, seat]) => usable(seat.runner, seat.command));
 		const outside = (author: string) => kept.filter(([, seat]) => seat.family !== base.authors[author]).length;
 		const count = Math.min(base[stage].count, ...authors.map(outside));
 		const dropped = Object.fromEntries(seats.filter(([name]) => !kept.some(([k]) => k === name)).map(([name]) => [name, null]));
-		if (count < 1) console.error(`shepherd: ${stage}: no reviewer from another model family is installed. Install the Codex CLI or Claude Code (whichever you do not write with), then run: shepherd init --force`);
+		if (count < 1) throw new Error(`No independent ${stage} reviewer found for ${authors.join(", ")}. Install a reviewer from another model family, configure a command reviewer in ${personalFile}, or select your desktop author with --author NAME.`);
+		if (count < base[stage].count) reductions.push(`${stage}: ${count} instead of ${base[stage].count} (${kept.map(([name]) => name).join(", ")})`);
 		if (Object.keys(dropped).length || count !== base[stage].count)
 			config[stage] = { ...(count !== base[stage].count ? { count: Math.max(1, count) } : {}), ...(Object.keys(dropped).length ? { seats: dropped } : {}) };
 	}
-	if (typeof base.decision.by === "string" && base.decision.by !== "owner" && !process.env[base.decision.by.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY"]) config.decision = { by: "owner" };
+	if (personal.decision?.by && requestedBy && JSON.stringify(personal.decision.by) !== JSON.stringify(requestedBy)) throw new Error(`The decider is set in ${personalFile}. Update it there.`);
+	if (personal.decision?.keyFile && requestedFile && personal.decision.keyFile !== requestedFile) throw new Error(`The decision key file is set in ${personalFile}. Update it there.`);
+	let keyFile = requestedFile ?? base.decision.keyFile;
+	let by: Settings["decision"]["by"] | undefined = personal.decision?.by ?? requestedBy;
+	if (!by) {
+		const [jev, openai] = await Promise.all([readKey("TYPESAFE_API_KEY", keyFile), readKey("OPENAI_API_KEY", keyFile)]);
+		if (jev && !openai) by = base.decision.by;
+		else by = await ask(`Who should decide after two failed reviews? ${openai ? "An OpenAI key was found. " : ""}Enter jev, a gpt- model name, command, or owner.`,
+			"Run shepherd init --decider NAME or --decider-command PROGRAM. For Jev, you can add --key-file PATH.");
+	}
+	if (by === "jev") by = defaults().decision.by;
+	if (by === "command") by = { command: [await ask("Which program should Shepherd call?", "Use --decider-command PROGRAM.")] };
+	loadSettings(base, { decision: { by } });
+	if (flags["key-file"] && (typeof by !== "string" || by === "owner")) throw new Error("--key-file needs a hosted decision model.");
+	if (typeof by !== "string") {
+		if (!has(by.command[0])) throw new Error("The configured decision program is unavailable. Install it or give its executable path.");
+	} else if (by !== "owner") {
+		if (!await decisionKey(by, keyFile)) {
+			const name = decisionKeyName(by);
+			if (keyFile) throw new Error(`The configured key file or environment must contain ${name}. Run shepherd init again after setting it.`);
+			keyFile = inputPath(await ask(`Which env file contains ${name}? Enter its path. Keep the key itself private.`, `Set ${name}, or run shepherd init --decider ${by} --key-file PATH.`));
+			if (!await decisionKey(by, keyFile)) throw new Error(`The chosen file does not contain ${name}.`);
+		}
+	}
+	if (flags["key-file"] && (!existsSync(keyFile!) || !statSync(keyFile!).isFile())) throw new Error("--key-file needs an existing env file.");
+	if (!personal.decision?.by) config.decision = { by };
+	if (keyFile && !personal.decision?.keyFile) config.decision = { ...config.decision, keyFile };
 	if (base.simplify && !ponytail()) config.simplify = null;
-	if (!process.env.LINEAR_API_KEY) config.tracker = { kind: "github" };
-	loadSettings(base, config); // refuses a result the gate would refuse
+	if (personal.tracker?.kind && flags.tracker && flags.tracker !== personal.tracker.kind) throw new Error(`The tracker is set in ${personalFile}. Update it there.`);
+	let tracker = personal.tracker?.kind ?? flags.tracker;
+	const linear = !!(await readKey("LINEAR_API_KEY"));
+	const github = !tracker && top.status === 0 && githubIssues();
+	if (!tracker) tracker = linear !== github ? (linear ? "linear" : "github") : await ask("Where do you keep tickets? Enter github or linear.", "Run shepherd init with --tracker github or --tracker linear.");
+	if (!personal.tracker?.kind) config.tracker = { kind: tracker };
+	if (tracker === "linear" && !linear) await requireKey("LINEAR_API_KEY");
+	if (reductions.length && !flags["accept-reviewers"]) {
+		const answer = await ask(`Installed reviewers allow ${reductions.join("; ")}. Use these counts? Enter yes to accept.`, "Install the other reviewers or pass --accept-reviewers to use the detected counts.");
+		if (answer.toLowerCase() !== "yes") throw new Error("No settings saved. Install more reviewers or configure your own seats before retrying.");
+	}
+	loadSettings(defaults(), config, personal);
 	mkdirSync(HOME, { recursive: true });
-	writeFileSync(file, `${JSON.stringify(config, null, "\t")}\n`);
-	console.log(`wrote ${file}:\n${JSON.stringify(config, null, "\t")}\nThese suggestions apply in repositories without team settings. Set personal overrides in ${join(HOME, "config.json")}. Run shepherd doctor in your target repository.`);
+	const temp = `${file}.${process.pid}.tmp`;
+	writeFileSync(temp, JSON.stringify(config, null, "\t") + "\n", { flag: "wx", mode: 0o600 });
+	try {
+		if (flags.force) renameSync(temp, file);
+		else linkSync(temp, file);
+	} finally {
+		if (existsSync(temp)) unlinkSync(temp);
+	}
+	console.log(`Saved ${file}. Review decisions: ${typeof by === "string" ? by : "custom command"}. Tickets: ${tracker}. Run shepherd doctor in your target repository.`);
+}
+
+async function checkExisting(config: Settings) {
+	const { by, keyFile } = config.decision;
+	if (typeof by === "object" && !has(by.command[0])) throw new Error("Install the configured decision program, then rerun shepherd init.");
+	if (typeof by === "string" && by !== "owner") await requireKey(decisionKeyName(by), keyFile);
+	if (config.tracker.kind === "linear") await requireKey("LINEAR_API_KEY");
+}
+
+async function requireKey(name: string, file?: string) {
+	if (await readKey(name, file)) return;
+	const instruction = `Set ${name} in ${file ?? join(HOME, ".env")} or export it before running shepherd init again.`;
+	await ask(`${instruction} If you updated the file, type done to check again.`, "Setup has not changed your settings.");
+	if (!await readKey(name, file)) throw new Error(instruction);
+}
+
+if (verb === "init") {
+	try { await init(rest); }
+	catch (error) { console.error(`shepherd: ${error instanceof Error ? error.message : error}`); process.exitCode = 2; }
 } else if (verb === "doctor") {
 	const author = rest[0] === "--author" && rest.length === 2 ? rest[1] : undefined;
 	if (rest.length && !author) { console.error("usage: shepherd doctor [--author <configured name>]"); process.exit(2); }
@@ -87,13 +213,13 @@ if (verb === "init") {
 				}
 			const by = config.decision.by;
 			if (typeof by === "string" && by !== "owner") {
-				const name = by.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY";
-				const key = await readKey(name, resolve(mainCheckout(), config.decision.keyFile ?? ".env"));
+				const name = decisionKeyName(by);
+				const key = await decisionKey(by, config.decision.keyFile);
 				line(!!key, `decider ${by} credential configured`, `set ${name} for automatic decisions, or explicitly choose "owner"`);
 			} else if (typeof by === "string") line(true, "decider: you");
 			else line(has(by.command[0]), `decider: ${by.command[0]}`, "install the configured decision command");
 			if (config.simplify) line(ponytail() ? true : "warn", `simplicity pass: ${config.simplify.skill ?? config.simplify.line}`, 'the Ponytail plugin was not found; do the pass by hand, or turn it off: "simplify": null');
-			if (config.tracker.kind === "linear") line(!!(await readKey("LINEAR_API_KEY", join(mainCheckout(), ".env"))), "tracker: Linear", 'set LINEAR_API_KEY, or use GitHub Issues: "tracker": {"kind": "github"}');
+			if (config.tracker.kind === "linear") line(!!(await readKey("LINEAR_API_KEY")), "tracker: Linear", 'set LINEAR_API_KEY, or use GitHub Issues: "tracker": {"kind": "github"}');
 			else line(target?.hasIssuesEnabled === true, "tracker: GitHub Issues", "enable Issues on the target repository or configure Linear");
 			const checks = config.precheck;
 			if (testManager) line(has(testManager), `package test command: ${testManager} run test`, `install ${testManager} or configure the team's precheck`);

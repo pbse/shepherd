@@ -5,7 +5,7 @@
 #   shepherd tracker <issue|comment|state|assign|create> ...
 #   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
 #   shepherd doctor            is this machine and repository ready?
-#   shepherd init [--force]    refresh ~/.shepherd/machine.json for repositories without team settings
+#   shepherd init [--force] [--author NAME] [--decider MODEL|--decider-command PROGRAM] [--key-file PATH] [--tracker github|linear] [--accept-reviewers]
 set -eu
 
 # This script's real folder, through any symlink to it.

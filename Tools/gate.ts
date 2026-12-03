@@ -20,7 +20,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairCase, repairProblem, type CapPacket } from "./cap-decision.ts";
 import { HOME, ignoreTmp, loadConfig, SKILL_DIR } from "./config.ts";
@@ -835,7 +835,7 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	const previousDecision = rows.filter((r) => r.kind === "cap" && r.stage === stage && r.planDecision === last.decision).at(-1);
 	preflight.reason = "missing-credential";
 	const service = typeof cfg.decision.by === "string";
-	const key = service ? await decisionKey(model, resolvePath(REPO, cfg.decision.keyFile ?? ".env")).catch(() => undefined) : undefined;
+	const key = service ? await decisionKey(model, cfg.decision.keyFile).catch(() => undefined) : undefined;
 	if (service && !key) return refuse("missing decision credential; ask the owner");
 	preflight = undefined;
 	reserveCap(`cap-${stage}-${last.run}.asked`);

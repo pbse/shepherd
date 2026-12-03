@@ -18,7 +18,7 @@ function project() {
 		const executable = Bun.which(cmd);
 		if (executable) symlinkSync(executable, join(bin, cmd));
 	}
-	const env = { ...process.env, HOME: join(sandbox, "user"), PATH: bin, SHEPHERD_HOME: home, SHEPHERD_BIN_DIR: join(sandbox, "user/bin"), LINEAR_API_KEY: "", TYPESAFE_API_KEY: "" };
+	const env = { ...process.env, HOME: join(sandbox, "user"), PATH: bin, SHEPHERD_HOME: home, SHEPHERD_BIN_DIR: join(sandbox, "user/bin"), LINEAR_API_KEY: "", TYPESAFE_API_KEY: "", OPENAI_API_KEY: "" };
 	const run = (cmd: string, ...args: string[]) => {
 		const r = spawnSync(cmd, args, { cwd: root, env, encoding: "utf8" });
 		return { code: r.status, out: r.stdout + r.stderr };
@@ -41,9 +41,10 @@ function project() {
 
 it("installs into an empty home and keeps team requirements after machine setup", () => {
 	const p = project();
-	expect(p.run("sh", join(p.install, "install.sh")).code).toBe(0);
+	expect(p.run("sh", join(p.install, "install.sh"), "--decider", "owner", "--tracker", "github", "--accept-reviewers").code).toBe(0);
 	expect(existsSync(join(p.env.HOME, ".agents/skills/shepherd/SKILL.md"))).toBe(true);
 	expect(existsSync(join(p.env.HOME, ".claude/skills/Shepherd/SKILL.md"))).toBe(true);
+	expect(p.run("sh", join(p.install, "install.sh"), "--decider", "owner", "--tracker", "github", "--accept-reviewers").code).toBe(0);
 	expect(p.cli("init").code).toBe(0);
 	expect(JSON.parse(p.cli("gate", "settings").out).plan.count).toBe(1);
 	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ decision: { by: { command: ["team-decider"] } } }));
@@ -54,8 +55,86 @@ it("installs into an empty home and keeps team requirements after machine setup"
 	expect(team.decision.by.command).toEqual(["team-decider"]);
 	writeFileSync(join(p.home, "config.json"), '{"plan":{"bar":39}}');
 	expect(JSON.parse(p.cli("gate", "settings").out).plan.bar).toBe(39);
+	expect(p.cli("init", "--force").out).toContain("configured decision program");
+	p.executable("team-decider", "exit 91");
+	writeFileSync(join(p.root, ".env"), "LINEAR_API_KEY=fixture-only\n");
 	expect(p.cli("init", "--force").code).toBe(0);
 	expect(readFileSync(join(p.home, "config.json"), "utf8")).toContain("39");
+});
+
+it("discovers machine credentials during installation and uses them for doctor", () => {
+	const p = project();
+	mkdirSync(p.home, { recursive: true });
+	writeFileSync(join(p.home, ".env"), "TYPESAFE_API_KEY=fixture-decision\nLINEAR_API_KEY=fixture-tracker\n");
+	const result = p.run("sh", join(p.install, "install.sh"), "--accept-reviewers");
+	expect(result.code).toBe(0);
+	const machine = readFileSync(join(p.home, "machine.json"), "utf8");
+	expect(machine + result.out).not.toContain("fixture-");
+	expect(JSON.parse(p.cli("gate", "settings").out).decision.by).toBe("jev-1.13.0");
+	expect(p.cli("doctor", "--author", "codex").out).toMatch(/ok +decider jev-.* credential configured/);
+	expect(p.cli("doctor", "--author", "codex").out).toMatch(/ok +tracker: Linear/);
+	expect(p.run("sh", join(p.install, "install.sh")).code).toBe(0);
+	expect(readFileSync(join(p.home, "machine.json"), "utf8")).toBe(machine);
+});
+
+it("leaves an unattended choice unresolved and accepts an explicit custom decider on retry", () => {
+	const p = project();
+	const first = p.run("sh", join(p.install, "install.sh"));
+	expect(first.code).toBe(2);
+	expect(first.out).toContain("--decider");
+	expect(existsSync(join(p.home, "machine.json"))).toBe(false);
+	p.executable("team-choice", "exit 91");
+	expect(p.cli("init", "--decider-command", "team-choice", "--tracker", "github", "--accept-reviewers").code).toBe(0);
+	expect(JSON.parse(p.cli("gate", "settings").out).decision.by).toEqual({ command: ["team-choice"] });
+});
+
+it("keeps a team's chosen service and discovers its credentials even on first install", () => {
+	const p = project();
+	writeFileSync(join(p.root, "shepherd.config.json"), "{}");
+	p.commit();
+	const install = () => p.run("sh", join(p.install, "install.sh"));
+	expect(install().out).toContain("Set TYPESAFE_API_KEY");
+	writeFileSync(join(p.root, ".env"), "TYPESAFE_API_KEY=fixture-decision\nLINEAR_API_KEY=fixture-tracker\n");
+	expect(install().code).toBe(0);
+	expect(existsSync(join(p.home, "machine.json"))).toBe(false);
+});
+
+it("requires consent for fewer reviewers and can repair a broken machine profile", () => {
+	const p = project();
+	mkdirSync(p.home, { recursive: true });
+	const file = join(p.home, "machine.json");
+	writeFileSync(file, "broken");
+	const args = ["init", "--force", "--decider", "owner", "--tracker", "github"];
+	expect(p.cli(...args).out).toContain("--accept-reviewers");
+	expect(readFileSync(file, "utf8")).toBe("broken");
+	expect(p.cli(...args, "--accept-reviewers").code).toBe(0);
+	expect(JSON.parse(readFileSync(file, "utf8")).plan.count).toBe(1);
+});
+
+it("asks when provider keys or trackers give several choices", () => {
+	const p = project();
+	p.env.OPENAI_API_KEY = "fixture-openai";
+	p.env.TYPESAFE_API_KEY = "fixture-jev";
+	p.env.LINEAR_API_KEY = "fixture-linear";
+	p.executable("gh", 'test "$1" = repo && echo true');
+	expect(p.cli("init").out).toContain("Who should decide");
+	expect(p.cli("init", "--decider", "gpt-example").out).toContain("Where do you keep tickets?");
+	expect(existsSync(join(p.home, "machine.json"))).toBe(false);
+	expect(p.cli("init", "--decider", "gpt-example", "--tracker", "github", "--accept-reviewers").code).toBe(0);
+	expect(JSON.parse(p.cli("gate", "settings").out).decision.by).toBe("gpt-example");
+});
+
+it("resolves a supplied env file from the directory where the installer was called", () => {
+	const p = project();
+	const subdir = join(p.root, "service");
+	mkdirSync(subdir);
+	writeFileSync(join(subdir, "decision.env"), "TYPESAFE_API_KEY=private-fixture\n");
+	const result = p.run("sh", "-c", 'cd service && exec sh "$1" --decider jev --key-file decision.env --tracker github --accept-reviewers', "sh", join(p.install, "install.sh"));
+	expect(result.code).toBe(0);
+	expect(result.out).not.toContain("private-fixture");
+	const settings = JSON.parse(p.cli("gate", "settings").out);
+	expect(readFileSync(settings.decision.keyFile, "utf8")).toBe("TYPESAFE_API_KEY=private-fixture\n");
+	expect(p.cli("doctor", "--author", "codex").out).toMatch(/ok +decider jev-.* credential configured/);
 });
 
 it("runs ordered team skills from the base and resumes at the next unfinished skill", () => {
@@ -108,10 +187,11 @@ it("reports missing hosting, checks and a missing command decider without callin
 
 it("finds the Jev credential file outside the repository and reports when it is missing", () => {
 	const p = project();
-	expect(p.cli("init").code).toBe(0);
+	expect(p.cli("init", "--decider", "owner", "--tracker", "github", "--accept-reviewers").code).toBe(0);
 	const keyFile = join(p.home, "test credentials.env");
 	writeFileSync(join(p.home, "config.json"), JSON.stringify({ decision: { by: "jev-1.13.0", keyFile } }));
 	const doctor = () => p.cli("doctor", "--author", "codex").out;
+	writeFileSync(join(p.home, ".env"), "TYPESAFE_API_KEY=another-fixture\n");
 	expect(doctor()).toMatch(/FAIL +decider jev-1\.13\.0 credential configured/);
 	writeFileSync(keyFile, "TYPESAFE_API_KEY=fixture-only\n");
 	const ready = doctor();

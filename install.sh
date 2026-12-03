@@ -30,7 +30,14 @@ link "$root" "$HOME/.claude/skills/Shepherd"
 link "$root" "$HOME/.agents/skills/shepherd"
 if [ -d "$HOME/.codex/skills" ]; then link "$root" "$HOME/.codex/skills/shepherd"; fi
 link "$root/bin/shepherd" "$bin/shepherd"
+if [ ! -L "$bin/shepherd" ] || [ "$(readlink "$bin/shepherd")" != "$root/bin/shepherd" ]; then
+	echo "The launcher at $bin/shepherd belongs to another installation. Choose a different SHEPHERD_BIN_DIR and rerun this installer." >&2
+	exit 2
+fi
 case ":$PATH:" in *":$bin:"*) ;; *) echo "note    add $bin to your PATH to run shepherd by name (or call $root/bin/shepherd)" ;; esac
 echo
-echo "Next: shepherd init     settings for the reviewers this machine has"
-echo "      shepherd doctor   checks this machine and the repository you are in"
+if [ "${1:-}" = "--links-only" ] && [ "$#" -eq 1 ]; then
+	echo "Installed the launcher and skills. Run shepherd init from your target repository when you are ready."
+	exit 0
+fi
+exec "$root/bin/shepherd" init "$@"
