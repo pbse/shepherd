@@ -607,11 +607,17 @@ export const countedRounds = (receipts: any[], stage: string) =>
 // unanswered). Otherwise stopping a round at its first FAIL would buy a fresh try that the cap never counts.
 export const failedAnyway = (r: any): boolean =>
 	(r.seats ?? []).some((s: any) => s.verdict === "FAIL" || (s.attempts ?? []).some((a: any) => a.verdict === "FAIL" && !a.why));
+export function answeredRepair(events: any[], referralTime: number) {
+	const asks = events.filter(r => r.event === "asked");
+	return Number.isFinite(referralTime) && asks.length === 1 && asks[0].reason === "repair" &&
+		asks[0].start >= referralTime && events.slice(events.indexOf(asks[0]) + 1).some(r => r.event === "answered");
+}
 export function canReread(failed: { tree: string; base: string; author: string }, base: string, tree: string, author: string, flags: string[]) {
 	return failed.base === base && failed.tree === tree && failed.author === author &&
 		!["--delta", "--waive", "--cap-decision"].some(f => flags.includes(f));
 }
 export function capRuns(receipts: any[], stage: string, after = 2): number[] | undefined {
+	receipts = receipts.slice(receipts.findLastIndex(r => r.kind === "decision") + 1);
 	const counted = new Set(countedRounds(receipts, stage));
 	const rounds = receipts.filter((r) => r.kind === "gate" && r.stage === stage && (counted.has(r) || failedAnyway(r)));
 	const closed = new Set(receipts.filter((r) => r.kind === "close" && r.stage === stage).map((r) => r.run));

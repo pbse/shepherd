@@ -16,11 +16,40 @@ const actions = {
 const handoffKinds = ["diff-proof", "test", "fixture", "existing-query"];
 const kinds = ["repair", ...handoffKinds, "optional", "owner", "private"];
 const short = (s: unknown) => typeof s === "string" && !!s.trim() && s.length <= 1600;
-type Example = { input: string; expected: string; observed?: string; result?: { file: string; path: string[] } };
-type Checks = { reference: string; original: Example; neighbor: Example };
+type RepairCase = { input: string; at: string; before: string; expected: string };
+
+export function repairCase(issue: string): RepairCase | undefined {
+	const lines = issue.split("\n");
+	const index = lines.findIndex(line => /^Repair case:/i.test(line));
+	if (index < 0 || lines.slice(index + 1).some(line => /^Repair case:/i.test(line))) return;
+	let fence = "";
+	for (const prior of lines.slice(0, index)) {
+		const mark = prior.trimStart().match(/^(`{3,}|~{3,})(.*)$/);
+		if (mark && !fence) fence = mark[1];
+		else if (mark && mark[1].startsWith(fence) && !mark[2].trim()) fence = "";
+	}
+	if (fence) return;
+	const line = lines[index];
+	const json = line.slice(line.indexOf(":") + 1).trim();
+	try {
+		const value = JSON.parse(json);
+		const fields = ["input", "at", "before", "expected"];
+		// JSON.parse accepts duplicate keys. Count separators outside strings as well.
+		if (json.replace(/"(?:\\.|[^"\\])*"/g, "").split(":").length !== 5 ||
+			!value || Object.keys(value).length !== 4 || !fields.every(key => short(value[key])) ||
+			value.before.trim() === value.expected.trim()) return;
+		return value;
+	} catch { return; }
+}
+type Example = { before?: string; input: string; expected: string; observed?: string; result?: { file: string; path: string[] } };
+type Checks = { at?: string; reference: string; original: Example; neighbor: Example };
 type Finding = { issue: string; kind: string; evidence: string; next: string; checks?: Checks; smallerChecks?: Checks };
-function checkProblem(pair?: Checks): string | undefined {
+function checkProblem(issue: string, pair?: Checks): string | undefined {
 	if (!pair || !short(pair.reference)) return "supply the local check reference";
+	const source = repairCase(issue);
+	if (!source) return "the saved reviewer finding needs one Repair case line";
+	if (pair.at !== source.at || pair.original?.input !== source.input || pair.original.before !== source.before ||
+		pair.original.expected !== source.expected) return "check the original input, decision and outcomes named by the reviewer";
 	for (const which of ["original", "neighbor"] as const) {
 		const sample = pair[which];
 		if (!sample || !short(sample.input)) return `${which}: supply the input`;
@@ -31,12 +60,12 @@ function checkProblem(pair?: Checks): string | undefined {
 	}
 	if (pair.original.input.trim() === pair.neighbor.input.trim()) return "neighbor: use a different input";
 }
-const checked = (pair?: Checks) => !checkProblem(pair);
+const checked = (issue: string, pair?: Checks) => !checkProblem(issue, pair);
 
 export function repairProblem(findings: CapPacket["findings"]) {
 	for (const [id, item] of Object.entries(findings)) {
 		if (item.kind === "optional") continue;
-		const why = checkProblem(item.checks);
+		const why = checkProblem(item.issue, item.checks);
 		if (why) return `${id} ${why}. Read or rerun the source check and record its actual result before retrying.`;
 	}
 }
@@ -125,10 +154,10 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 		return { implement: actions.implement, owner: actions.owner };
 	readResults(packet.findings, directory);
 	const required = items.filter(i => i.kind !== "optional");
-	if (!required.every(i => checked(i.checks))) return { owner: actions.owner };
+	if (!required.every(i => checked(i.issue, i.checks))) return { owner: actions.owner };
 	return {
 		...(required.length > 0 && { review: actions.review }),
-		...(packet.smallerFix && required.length && required.every(i => packet.smallerFix!.trim() !== i.next.trim() && checked(i.smallerChecks) && sameCases(i.checks!, i.smallerChecks!)) ? { narrow: actions.narrow } : {}),
+		...(packet.smallerFix && required.length && required.every(i => packet.smallerFix!.trim() !== i.next.trim() && checked(i.issue, i.smallerChecks) && sameCases(i.checks!, i.smallerChecks!)) ? { narrow: actions.narrow } : {}),
 		...(items.some(i => i.kind === "optional") && { followup: actions.followup }),
 		owner: actions.owner,
 	};
@@ -185,7 +214,7 @@ function decisionInput(local: LocalState, offered: CapOptions) {
 		stage: local.stage, reviewsLeft: local.reviewsLeft,
 		previousDecision: local.previousDecision && Object.hasOwn(actions, local.previousDecision) ? local.previousDecision : "none",
 		findings: Object.fromEntries(kinds.map(kind => [kind, Math.min(3, items.filter(i => i.kind === kind).length)])),
-		...(options.review && { originalAndNeighborPassed: items.filter(i => i.kind !== "optional").every(i => checked(i.checks)) }),
+		...(options.review && { originalAndNeighborPassed: items.filter(i => i.kind !== "optional").every(i => checked(i.issue, i.checks)) }),
 	};
 	return { state, options };
 }

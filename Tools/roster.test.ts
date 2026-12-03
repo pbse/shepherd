@@ -11,6 +11,7 @@ import {
 	agyTries,
 	blockingFindings,
 	CAPACITY,
+	answeredRepair,
 	capRuns,
 	acceptanceLine,
 	changedNames,
@@ -624,11 +625,53 @@ describe("the round cap", () => {
 		finding.kind = "owner";
 		expect(Object.keys(actions("diff"))).toEqual(["owner"]);
 	});
+	it("separates an answered repair from operating permission and starts a fresh sequence after a plan decision", () => {
+		const ask = { event: "asked", reason: "repair", start: 10 };
+		const answer = { event: "answered", start: 11 };
+		expect(answeredRepair([ask, answer], 9)).toBe(true);
+		for (const reason of ["permission", "scope", "other"])
+			expect(answeredRepair([{ ...ask, reason }, answer], 9)).toBe(false);
+		expect(answeredRepair([ask, answer], 12)).toBe(false);
+		expect(answeredRepair([answer, ask], 9)).toBe(false);
+		expect(answeredRepair([ask, answer, ask], 9)).toBe(false);
+		for (const stage of ["plan", "diff"]) {
+			const fail = (run: number) => ({ kind: "gate", stage, run, seats: [{ verdict: "FAIL" }] });
+			const rows = [fail(1), fail(2), { kind: "decision" }];
+			expect(capRuns([...rows, fail(3)], stage)).toBeUndefined();
+			expect(capRuns([...rows, fail(3), fail(4)], stage)).toEqual([3, 4]);
+		}
+	});
+	it("requires the repair to fix the decision named by the independent reviewer", () => {
+		const declared = { at: "writer decision", input: "no policy row", before: "commits early", expected: "waits" };
+		const line = "Repair case: " + JSON.stringify(declared);
+		const issue = "BLOCKING: the writer commits too early";
+		const original = { input: declared.input, before: declared.before, expected: declared.expected, observed: "waits" };
+		const checks = { reference: "local trace", at: declared.at, original, neighbor: { input: "existing row", expected: "commits", observed: "commits" } };
+		const finding = { issue: issue + "\n" + line, checks, kind: "repair", evidence: "writer trace", next: "wait for policy" };
+		const findings = { first: finding };
+		const packet = { promise: "safe write", previous: "guard added", findings };
+		for (const stage of ["plan", "diff"] as const) {
+			const actions = () => capOptions(packet, findings, packet.promise, stage, false);
+			const proof = () => ownerRepairProof({ run: 2, findings }, 2, findings);
+			expect(actions()).toHaveProperty("review");
+			expect(proof()).toBe(findings);
+			finding.checks = { ...checks, at: "plan wording", original: { input: "Approach section", before: "absent", expected: "present", observed: "present" } };
+			expect(actions()).not.toHaveProperty("review");
+			expect(proof).toThrow();
+			finding.checks = checks;
+			for (const invalid of [issue + " quotes " + JSON.stringify(declared), line + "\n" + line, issue + " quotes " + line + "\n```text\n" + line + "\n```", "Repair case: {}"]) {
+				finding.issue = invalid;
+				expect(actions()).not.toHaveProperty("review");
+				expect(proof).toThrow();
+			}
+			finding.issue = issue + "\n" + line;
+		}
+	});
 	it("withholds every review purchase with a broken neighbor while keeping a settled plan handoff", () => {
-		const original = { input: "original", expected: "three", observed: "three" };
+		const original = { before: "two", input: "original", expected: "three", observed: "three" };
 		const neighbor = { input: "neighbor", expected: "zero", observed: "three" };
-		const checks = { reference: "local probe", original, neighbor };
-		const repair = { kind: "repair", issue: "required", evidence: "local", next: "fix", checks, smallerChecks: checks };
+		const checks = { at: "count", reference: "local probe", original, neighbor };
+		const repair = { kind: "repair", issue: 'required\nRepair case: {"at":"count","input":"original","before":"two","expected":"three"}', evidence: "local", next: "fix", checks, smallerChecks: checks };
 		const optional = { kind: "optional", issue: "optional", evidence: "local", next: "defer" };
 		const packet = { promise: "count each row", previous: "wrong count", smallerFix: "reuse counter", findings: { a: repair, b: optional } };
 		const options = () => Object.keys(capOptions(packet, packet.findings, packet.promise, "diff", false));
@@ -667,9 +710,9 @@ describe("the round cap", () => {
 				return Response.json({ model, answers: openai ? answers : Object.fromEntries(answers.map((a) => [a.name, a])) });
 			};
 			const marker = "fictional-local-only";
-			const original = { input: marker, expected: marker, observed: marker };
-			const checks = { reference: marker, original, neighbor: { ...original, input: marker + " neighbor" } };
-			const finding = { kind: "repair", issue: marker, evidence: marker, next: marker, checks, smallerChecks: checks };
+			const original = { before: "wrong", input: marker, expected: marker, observed: marker };
+			const checks = { at: marker, reference: marker, original, neighbor: { ...original, input: marker + " neighbor" } };
+			const finding = { kind: "repair", issue: "Repair case: " + JSON.stringify({ at: marker, input: marker, before: "wrong", expected: marker }), evidence: marker, next: marker, checks, smallerChecks: checks };
 			const local = { stage: "diff" as const, reviewsLeft: 2, previousDecision: marker, findings: { [marker]: finding }, promise: marker, previous: marker, smallerFix: marker };
 			const result = await chooseAtCap(model, "test", local, { ...options, review: marker }, THRESHOLDS, send);
 			expect(result.action).toBe("owner");
