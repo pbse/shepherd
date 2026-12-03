@@ -3,6 +3,8 @@
 // metrics.ts and roster.test.ts share it.
 
 export type Stage = "plan" | "diff";
+export const hookStages = ["pickup", "plan", "implement", "diff", "ci", "merge"] as const;
+export type HookStage = (typeof hookStages)[number];
 export type Runner = "codex" | "claude" | "agy" | "command";
 export type Seat = {
 	family: string;
@@ -22,6 +24,7 @@ export type Settings = {
 	plansDir: string;
 	tmpDir: string;
 	rules: string[];
+	hooks: Partial<Record<HookStage, string[]>>;
 	authors: Record<string, string>;
 	plan: StageSeats & { bar: number };
 	diff: StageSeats;
@@ -39,6 +42,7 @@ export type Settings = {
 	tracker: { kind: "linear" | "github"; states: { started: string; review: string; done: string } };
 	workspace: { create: string; remove: string };
 	precheck: {
+		ciOnly?: boolean;
 		budgetMinutes: number;
 		env: Record<string, string>;
 		steps: { name: string; run: string }[];
@@ -98,8 +102,17 @@ export function loadSettings(...layers: unknown[]): Settings {
 	const stages = (v: any) => whole(v) || (isObject(v) && whole(v.plan) && whole(v.diff) && Object.keys(v).length === 2);
 	check(s, "(top)", {
 		base: text, remote: [(v) => typeof v === "string", 'a remote name, or "" for a local base branch'], plansDir: text, tmpDir: text, rules: texts,
-		authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
+		hooks: any, authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
 	});
+	const skillPath = (p: string) => {
+		const path = p.replace(/^~\/\.(?:agents|claude|codex)\/skills\//, "");
+		return path.endsWith("/SKILL.md") && path.split("/").every(part =>
+			/^[.\w-][.\w -]*$/.test(part) && part !== "." && part !== "..");
+	};
+	check(s.hooks, "hooks", Object.fromEntries(hookStages.map(stage => [stage + "?", [
+		(v: unknown) => Array.isArray(v) && v.every(p => typeof p === "string" && skillPath(p)) && new Set(v).size === v.length,
+		"an ordered list of distinct SKILL.md paths",
+	]])));
 	if (!isObject(s.authors) || !Object.keys(s.authors).length || !Object.values(s.authors).every(named)) fail("authors", "must map each author name to its model family");
 	// Families compare exactly, so one written two ways ("Anthropic", "anthropic") would let a family review its own work.
 	const families = [...Object.values<string>(s.authors), ...(["plan", "diff"] as const).flatMap((stage) => Object.values<any>(s[stage]?.seats ?? {}).map((seat) => seat?.family).filter(named))];
@@ -138,7 +151,8 @@ export function loadSettings(...layers: unknown[]): Settings {
 	check(s.tracker, "tracker", { kind: [(v) => v === "linear" || v === "github", "linear or github"], states: [isObject, "an object"] });
 	check(s.tracker.states, "tracker.states", { started: text, review: text, done: text });
 	check(s.workspace, "workspace", { create: text, remove: text });
-	check(s.precheck, "precheck", { budgetMinutes: count, env: [(v) => isObject(v) && Object.values(v).every((x) => typeof x === "string"), "an object of strings"], steps: [Array.isArray, "a list"], tests: any });
+	check(s.precheck, "precheck", { "ciOnly?": [(v) => typeof v === "boolean", "true or false"], budgetMinutes: count, env: [(v) => isObject(v) && Object.values(v).every((x) => typeof x === "string"), "an object of strings"], steps: [Array.isArray, "a list"], tests: any });
+	if (s.precheck.ciOnly && (s.precheck.steps.length || s.precheck.tests)) fail("precheck.ciOnly", "choose local checks or CI only");
 	s.precheck.steps.forEach((step: unknown, i: number) => check(step, `precheck.steps[${i}]`, { name: [(v) => named(v) && !v.startsWith("unit tests"), 'a name that does not start with "unit tests"'], run: text }));
 	if (new Set(s.precheck.steps.map((x: any) => x.name)).size !== s.precheck.steps.length) fail("precheck.steps", "step names must differ");
 	if (s.precheck.tests !== null) {

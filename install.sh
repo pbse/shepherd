@@ -14,7 +14,7 @@ link() { # link <target> <link path>: keeps our own link, never replaces a real 
 }
 unlink_ours() { if [ -L "$2" ] && [ "$(readlink "$2")" = "$1" ]; then rm "$2"; echo "removed $2"; fi; }
 
-command -v bun >/dev/null 2>&1 || command -v node >/dev/null 2>&1 || { echo "Shepherd needs Bun (https://bun.sh) or Node 23.6+ (https://nodejs.org)." >&2; exit 1; }
+command -v bun >/dev/null 2>&1 || node --experimental-strip-types -e '' >/dev/null 2>&1 || { echo "Shepherd needs Bun or Node with TypeScript support (22.6+)." >&2; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "Shepherd needs git." >&2; exit 1; }
 
 if [ "${1:-}" = "--uninstall" ]; then
@@ -26,8 +26,8 @@ if [ "${1:-}" = "--uninstall" ]; then
 fi
 
 # Claude Code reads ~/.claude/skills; Codex reads ~/.agents/skills (and ~/.codex/skills on some setups).
-if [ -d "$HOME/.claude" ]; then link "$root" "$HOME/.claude/skills/Shepherd"; fi
-if [ -d "$HOME/.agents" ]; then link "$root" "$HOME/.agents/skills/shepherd"; fi
+link "$root" "$HOME/.claude/skills/Shepherd"
+link "$root" "$HOME/.agents/skills/shepherd"
 if [ -d "$HOME/.codex/skills" ]; then link "$root" "$HOME/.codex/skills/shepherd"; fi
 link "$root/bin/shepherd" "$bin/shepherd"
 case ":$PATH:" in *":$bin:"*) ;; *) echo "note    add $bin to your PATH to run shepherd by name (or call $root/bin/shepherd)" ;; esac

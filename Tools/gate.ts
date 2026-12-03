@@ -34,6 +34,8 @@ import {
 	codexListing,
 	deciderName,
 	expectedSeats,
+	hookStages,
+	type HookStage,
 	formatSeats,
 	judge,
 	acceptanceLine,
@@ -153,6 +155,66 @@ function fingerprint(root = ".", paths: string[] = []): string {
 	} finally {
 		rmSync(index, { force: true });
 	}
+}
+// A receipt records the session agent's use of one team skill. The CLI never executes skill text.
+function pendingHook(stage: HookStage, snapshot?: string, pr?: string) {
+	const skills = cfg.hooks[stage];
+	if (!skills?.length) return;
+	const rows = read();
+	let anchor: string;
+	switch (stage) {
+		case "pickup": anchor = git(["branch", "--show-current"]); break;
+		case "implement": {
+			const why = undecided(rows);
+			if (why) return refuse(why);
+			const decision = rows.findLast(r => r.kind === "decision");
+			if (decision.policy !== POLICY.hash) return refuse("the plan decision used different settings");
+			anchor = String(decision.start);
+			break;
+		}
+		case "plan": case "diff": anchor = snapshot ?? fingerprint(); break;
+		case "ci": case "merge": anchor = `PR ${pr} at ${snapshot}`; break;
+	}
+	const base = forkPoint();
+	for (const skill of skills) {
+		const token = createHash("sha256").update(JSON.stringify([dir, POLICY.hash, stage, skill, base, anchor])).digest("hex");
+		if (!rows.some(r => r.kind === "hook" && r.token === token)) return { stage, skill, token, anchor, ...loaded.hookFiles[skill] };
+	}
+}
+function requireHooks(stage: HookStage, snapshot?: string, pr?: string) {
+	const pending = pendingHook(stage, snapshot, pr);
+	if (pending) refuse(`complete ${pending.skill} first: gate hook ${stage}${pr ? " --pr " + pr : ""}`);
+}
+function hook(args: string[]) {
+	const [name, ...options] = args;
+	const stage = hookStages.find(s => s === name);
+	const hosted = stage === "ci" || stage === "merge";
+	const pr = hosted && options[0] === "--pr" ? options.splice(0, 2)[1] : undefined;
+	const [action, token, result] = options;
+	if (!stage || (hosted && !/^\d+$/.test(pr ?? "")) || (options.length && !(options.length === 3 && action === "--done" && result?.trim())))
+		refuse('usage: gate hook <stage> [--pr <number> for ci and merge] [--done <token> "<observed result>"]');
+	let head: string | undefined;
+	if (hosted && cfg.hooks[stage]?.length) {
+		head = git(["rev-parse", "HEAD"]);
+		if (git(["status", "--porcelain"])) refuse(`check out the PR head with a clean worktree before its ${stage} skill`);
+		approvedPr(pr!, head);
+		if (stage === "merge") passingChecks(pr!, head);
+	}
+	if (stage === "plan") requireHooks("pickup");
+	if (stage === "diff") requireHooks("implement");
+	if (stage === "merge" && cfg.hooks.merge?.length) requireHooks("ci", head, pr);
+	const pending = pendingHook(stage, head, pr);
+	if (!action) {
+		if (!pending) return console.log(JSON.stringify({ stage, done: true }));
+		const instructions = pending.instructions ?? git(["show", pending.source]);
+		if (!instructions.trim()) refuse(`hook ${pending.skill} has no instructions`);
+		return console.log(JSON.stringify({ ...pending, instructions }, null, 2));
+	}
+	if (!pending || pending.token !== token) refuse(`the skill or its input changed, or it already finished. Read gate hook ${stage} again`);
+	const row = { kind: "hook", stage, skill: pending.skill, token, anchor: pending.anchor, policy: POLICY.hash, result: result.trim(), start: Date.now() };
+	appendFileSync(receipts, JSON.stringify(row) + "\n");
+	keep(row);
+	console.log(JSON.stringify({ recorded: pending.skill, done: cfg.hooks[stage]?.at(-1) === pending.skill }));
 }
 // The Shepherd contents this gate executes (uncommitted edits included) against its upstream's default branch: a stale
 // install would run rules and a roster the published skill no longer has. An install with no upstream is only named.
@@ -429,6 +491,7 @@ function rosterCommand(args: string[]) {
 	const author = args.includes("--author") ? (flag(args, "--author") ?? "") : Object.keys(cfg.authors)[0];
 	const skill = skillIdentity(args);
 	console.log(`settings: ${loaded.files.join(" + ")}`);
+	for (const [stage, skills] of Object.entries(cfg.hooks)) if (skills.length) console.log(`team skills at ${stage}: ${skills.join(", ")}`);
 	console.log(`base ${BASE}; authors ${Object.entries(cfg.authors).map(([name, family]) => `${name} (${family})`).join(", ")}; reviewing ${author}'s work`);
 	let refused = false;
 	for (const stage of ["plan", "diff"] as const)
@@ -839,9 +902,11 @@ async function round(stage: string, file: string, args: string[]) {
 	const capped = capRuns(rows, stage, perStage(cfg.decision.after, stage as Stage));
 	if (!moreRounds && capped && !args.includes("--cap-decision"))
 		refuse(`${stage} runs ${capped.join(" and ")} failed. ${reviewRoute(read(), stage)?.next ?? "Read the current plan decision."}`);
-	const skill = skillIdentity(args);
 	const base = forkPoint();
 	const tree = fingerprint();
+	requireHooks(stage === "plan" ? "pickup" : "implement");
+	requireHooks(stage, tree);
+	const skill = skillIdentity(args);
 	let rereadOf: number | undefined;
 	let proof: { run: number; findings: CapPacket["findings"] } | undefined;
 	if (capped && moreRounds) {
@@ -1071,7 +1136,11 @@ function proceed(args: string[]) {
 	};
 	const [words, limits, from] = [text("--override"), text("--limits"), text("--split")];
 	if (from && args.includes("--cap-decision")) refuse("a cap decision cannot bind a split");
-	if (from) return split(from);
+	if (from) {
+		requireHooks("pickup");
+		requireHooks("plan");
+		return split(from);
+	}
 	const round = planRounds(read()).at(-1);
 	if (!round) refuse("no plan round to decide on");
 	if (fingerprint() !== round.tree) refuse(`the worktree changed after plan run ${round.run}; send the change to the seats as a delta (SKILL.md rule 8)`);
@@ -1343,6 +1412,8 @@ function record(args: string[]) {
 	const binding = splitOf(all);
 	const undone = undecided(all);
 	if (undone) no(undone);
+	if (!cfg.precheck.steps.length && !cfg.precheck.tests && !cfg.precheck.ciOnly)
+		no("configure precheck.steps, precheck.tests or explicit precheck.ciOnly before approving");
 	if (!round) no("no diff round on a still tree");
 	// The seats' verdict covers the plan decision in force only when their round was stamped with it.
 	if (round.decision !== decision.start) no(`diff run ${round.run} was not reviewed under the plan decision in force; rerun the round`);
@@ -1422,7 +1493,7 @@ function record(args: string[]) {
 	const starts = runs.filter((r) => r.start === check.since && r.policy === check.policy);
 	if (check.since !== undefined && (!neutralSkips(check) || starts.length !== 1 || starts[0].base !== fork || !cleanStart(starts[0], runs)))
 		no(`precheck's run on that tree reused checks it cannot: a skip left a failure unchecked, or the run at ${check.since} it started from is not clean and chained to a clean full run on fork point ${fork.slice(0, 10)}`);
-	console.log(`Approved: ${which}; the index ${candidate.slice(0, 10)} matches (${how})${after}; precheck clean`);
+	console.log(`Approved: ${which}; the index ${candidate.slice(0, 10)} matches (${how})${after}; ${cfg.precheck.ciOnly ? "CI only, passing head check required before merge" : "precheck clean"}`);
 }
 
 // Renders the handoff comment (SKILL.md stage 2) from the records, so every field Resume compares comes from its source.
@@ -1488,12 +1559,8 @@ function handoff(args: string[]) {
 
 // The merge, through the gate (SKILL.md stage 6): the pull request is open and unheld, its head is the approved tree and
 // close enough to its base, its checks are green, and the owner's own words approve it. Then the settings' merge command.
-function merge(args: string[]) {
-	const pr = args[0] ?? "";
-	const approved = flag(args, "--head") ?? "";
-	const words = flag(args, "--approved")?.replace(/\s+/g, " ").trim();
-	if (!/^\d+$/.test(pr) || !/^[0-9a-f]{40}$/.test(approved) || !words || words.startsWith("--")) refuse('usage: gate.ts merge <PR number> --head <approved commit SHA> --approved "<the owner\'s words>"');
-	const gh = (...a: string[]) => spawnSync("gh", a, { encoding: "utf8" });
+const gh = (...a: string[]) => spawnSync("gh", a, { encoding: "utf8", timeout: 30_000 });
+function approvedPr(pr: string, approved: string) {
 	const view = gh("pr", "view", pr, "--json", "state,isDraft,baseRefName,headRefOid,labels");
 	if (view.status !== 0) refuse(`gh pr view ${pr}: ${(view.stderr || view.error?.message || "").trim()}`);
 	const p = JSON.parse(view.stdout);
@@ -1506,15 +1573,19 @@ function merge(args: string[]) {
 	].filter(Boolean);
 	if (stops.length) refuse(`#${pr} cannot merge: ${stops.join("; ")}`);
 	const approval = spawnSync(SELF[0], [...SELF.slice(1), "record", "--head", p.headRefOid], { encoding: "utf8" });
-	console.log(`${approval.stdout}${approval.stderr}`.split("\n").find((l) => l.startsWith("Approved:")) ?? "Approved: no, record gave no answer");
-	if (approval.status !== 0) process.exit(1);
+	const line = `${approval.stdout}${approval.stderr}`.split("\n").find(l => l.startsWith("Approved:")) ?? "record gave no approval";
+	if (approval.status !== 0) refuse(line);
+	return line;
+}
+function passingChecks(pr: string, approved: string) {
 	// The required checks where the repository names any, else every check. Only gh's own "no checks" answer means
 	// there is none: any other failed read refuses, so an outage never reads as green.
 	const checksOf = (...extra: string[]): { name: string; bucket: string }[] | undefined => {
 		const r = gh("pr", "checks", pr, ...extra, "--json", "name,bucket");
 		try {
 			const list = JSON.parse(r.stdout);
-			if (Array.isArray(list)) return list;
+			if (r.status === 0 && Array.isArray(list) && list.every(c => typeof c?.name === "string" && ["pass", "skipping", "pending", "cancel", "fail"].includes(c.bucket))) return list;
+			if (Array.isArray(list) && list.length && (r.status === 1 || r.status === 8)) refuse(`#${pr}'s checks are not green`);
 		} catch {}
 		return /no (required )?checks reported/i.test(r.stderr ?? "") ? undefined : refuse(`gh pr checks ${pr}: ${(r.stderr || r.error?.message || "no answer").trim()}`);
 	};
@@ -1522,17 +1593,37 @@ function merge(args: string[]) {
 	const checks = required?.length ? required : (checksOf() ?? []);
 	const red = checksVerdict(checks);
 	if (red) refuse(`#${pr}'s checks are not green: ${red}`);
+	if (!checks.some(check => check.bucket === "pass")) {
+		if (cfg.precheck.ciOnly) refuse("CI only: the approved PR head needs at least one passing hosted check");
+		const tree = git(["rev-parse", `${approved}^{tree}`]);
+		const base = forkPoint(approved);
+		const local = read().findLast(r => r.kind === "precheck" && !r.void && r.tree === tree && r.base === base && r.policy === POLICY.hash);
+		if (!local?.ran || local.red.length || local.skipped.some((s: string) => !s.endsWith("(no unit files)")))
+			refuse("no passing hosted check: run the full local precheck on the approved commit");
+	}
+	return checks;
+}
+function merge(args: string[]) {
+	const pr = args[0] ?? "";
+	const approved = flag(args, "--head") ?? "";
+	const words = flag(args, "--approved")?.replace(/\s+/g, " ").trim();
+	if (!/^\d+$/.test(pr) || !/^[0-9a-f]{40}$/.test(approved) || !words || words.startsWith("--")) refuse('usage: gate.ts merge <PR number> --head <approved commit SHA> --approved "<the owner\'s words>"');
+	console.log(approvedPr(pr, approved));
+	requireHooks("ci", approved, pr);
+	requireHooks("merge", approved, pr);
+	const checks = passingChecks(pr, approved);
 	const current = gh("pr", "view", pr, "--json", "headRefOid", "--jq", ".headRefOid");
 	if (current.status !== 0 || current.stdout.trim() !== approved) refuse("the PR head changed or could not be verified after checks; ask the owner again");
-	const row = { kind: "merge", pr: +pr, head: p.headRefOid, words, checks: checks.length, policy: POLICY.hash, start: Date.now() };
+	const row = { kind: "merge", pr: +pr, head: approved, words, checks: checks.length, policy: POLICY.hash, start: Date.now() };
 	appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 	keep(row);
-	console.log(`Merge: #${pr} at ${p.headRefOid.slice(0, 10)}, approved on "${words}"; ${checks.length ? `${checks.length} checks green` : "the repository reports no checks"}`);
-	process.exit(spawnSync("sh", ["-c", cfg.merge.command.replaceAll("{pr}", pr).replaceAll("{sha}", p.headRefOid)], { stdio: "inherit" }).status ?? 1);
+	console.log(`Merge: #${pr} at ${approved.slice(0, 10)}, approved on "${words}"; ${checks.length} hosted checks`);
+	process.exit(spawnSync("sh", ["-c", cfg.merge.command.replaceAll("{pr}", pr).replaceAll("{sha}", approved)], { stdio: "inherit" }).status ?? 1);
 }
 
 const [command, ...rest] = process.argv.slice(2);
 if (command === "record") record(rest);
+else if (command === "hook") hook(rest);
 else if (command === "decide") await decide(rest[0], rest[1]?.startsWith("--") ? undefined : rest[1], rest);
 else if (command === "review-instruction") reviewInstruction(rest);
 else if (command === "clock") clockEvent(rest);

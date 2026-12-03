@@ -1,11 +1,11 @@
 #!/bin/sh
 # Runs one Shepherd tool on Bun or Node, whichever this machine has.
-#   shepherd gate <plan|diff|proceed|record|decide|close|merge|handoff|roster|settings|workspace|cap-report> ...
+#   shepherd gate <plan|diff|proceed|record|decide|close|merge|hook|handoff|roster|settings|workspace|cap-report> ...
 #   shepherd precheck [--replay <files>]
 #   shepherd tracker <issue|comment|state|assign|create> ...
 #   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
 #   shepherd doctor            is this machine and repository ready?
-#   shepherd init [--force]    write ~/.shepherd/config.json for the reviewers this machine has
+#   shepherd init [--force]    refresh ~/.shepherd/machine.json for repositories without team settings
 set -eu
 
 # This script's real folder, through any symlink to it.

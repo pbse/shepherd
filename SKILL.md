@@ -16,7 +16,7 @@ disable-model-invocation: true
 - who decides after failed rounds, after how many, at which stages and up to which ceiling (`decision`);
 - the plan bar (`plan.bar`), the base branch (`base`, `remote`), where plans and working files live (`plansDir`, `tmpDir`), the rules files (`rules`), the tracker (`tracker`), the worktree commands (`workspace`), the local checks (`precheck`, `testFiles`, `generated`) and the merge command (`merge`).
 
-They merge in this order: `<skill>/shepherd.defaults.json`, the repository's `shepherd.config.json` as the base branch has it at the fork point, then the owner's `~/.shepherd/config.json`. Nothing is read from the working copy, so a change cannot lower its own bar or point the gate at another branch's settings. `<skill>/bin/shepherd gate settings` prints the settings in force, and `gate.ts roster --author <name>` prints who would review and who decides. Where a step below names a setting, use its value.
+Start with the shipped defaults. Apply the repository's `shepherd.config.json` at the fork point, or the detected machine settings when the repository has no such file. Apply the owner's `~/.shepherd/config.json` last. `gate settings` prints the effective values. `gate roster --author <name>` lists the reviewers, decider and configured team skills.
 
 **House rules.** At pickup read each file the `rules` setting lists, and `SHEPHERD.md` at the repository root when the base branch has one. `SHEPHERD.md` adds this repository's own steps to the stages below (a generator to rerun, a migration only a person applies, a hook's quirks, a merge queue's label). It can add steps and stops. It cannot remove a gate.
 
@@ -43,6 +43,21 @@ While a round or precheck runs, only read; edit once every seat and precheck hav
 
 ## Stages
 
+**Team skills.** When the roster lists a skill for a stage, run `gate hook <stage>` in this ticket's worktree at the point below. For `ci` and `merge`, add `--pr <number>`. Follow the returned skill instructions in the current session with the ticket and stage as context. For a repository skill, read its supporting instructions and scripts from the same base revision shown in `source`. Run its checks against the ticket's actual work. Record success with `gate hook <stage> [--pr <number>] --done <token> "<what you observed>"`. Repeat until the response says `done`. With no skills listed, go straight to the stage.
+
+On resume, ask the gate for the next skill. If a skill stopped partway through an action, check what already happened before retrying. Fix routine failures within scope. Bring the owner only the choice or permission that is missing. Give skill results the same authority as the stage that called them. The independent reviewers decide their verdicts, the decider handles eligible repairs, and the owner approves the exact merge commit. Keep skill outputs local unless sharing is already authorized.
+
+| Stage | Run its team skills here |
+|---|---|
+| `pickup` | After the ticket qualifies and its worktree exists, before the probe and plan. |
+| `plan` | On the finished plan before sending it to the reviewers or binding a split. |
+| `implement` | After `gate proceed` records the decision, before writing the code. |
+| `diff` | On the staged candidate before starting the reviewers and precheck together. |
+| `ci` | On the open PR head while waiting for its checks. |
+| `merge` | After CI and the diff audit, before asking the owner to merge that head. |
+
+Plan and diff skills inspect the current tree. If the inspection calls for an edit, make it, then check the new tree. Keep CI and merge skills read-only. A new PR head needs fresh results.
+
 ### 1. Pick up
 At pickup and at resume, read this file in full first: a session that loaded an earlier revision follows it until it rereads. Then run `<skill>/bin/shepherd gate roster --author <your author name>`. A refusal (a model the runner does not list, too few reviewers outside your family) is fixed in the settings before anything else.
 
@@ -62,7 +77,7 @@ Choose the worktree name before the first question. Use the same name on resume.
   - the PR (`gh pr list --head <branch> --state all`) is as it says, with HEAD equal to an open PR's head and a clean `git status`, and `gate.ts record` (`--head <headRefOid>` for an open PR) prints the same state lines;
   - no other worktree, branch, or PR whose title names the ticket exists.
 
-  A merged PR whose worktree stage 6 removed means the run is done. Anything else (no handoff yet, any difference, receipts past the handoff, a missing worktree) is reported with `record`'s state lines and the latest receipts, and the owner picks the step; a scope change goes to the scope step below.
+  A merged PR whose worktree stage 6 removed means the run is done. If only team skill receipts advanced and their saved inputs still match, resume at the next skill for that stage. Anything else (no handoff yet, a different input, other receipts past the handoff, a missing worktree) is reported with `record`'s state lines and the latest receipts, and the owner picks the step; a scope change goes to the scope step below.
 - **The halts**, decided on that evidence. Each stops the run with the evidence and marks nothing:
   - `ALREADY DONE`: a merged PR or commit covers it, or its scope shipped under a sibling;
   - `STALE`: the premise no longer holds (the subsystem is gone, the decision was reversed, or the live evidence is `CONTRADICTED`);
@@ -127,7 +142,7 @@ After the simplicity pass (Reviewer roster), start these two together, in the ba
   5. the rest;
   6. last, files that another worktree's precheck saw fail in the last 7 days, unless the change touches them. This holds even over the first group.
 
-  A plan that does not fit the time left runs groups 1-4 only. What the budget does not reach is left to CI. A rerun on the same fork point starts from the latest clean run there: one whose chain of starts reaches a clean full run, and that skipped nothing for the time budget or earlier-red files not rerun, so no outstanding failure is carried forward. Its commands see only the change since that run's tree (through `{base}` and `{candidate}`), it reruns the tests that failed earlier, and `record` accepts it only on that chain. With nothing configured it records a clean run and CI is the only check.
+  A plan that does not fit the time left runs groups 1-4 only. What the budget does not reach is left to CI. A rerun on the same fork point starts from the latest clean run there: one whose chain of starts reaches a clean full run, and that skipped nothing for the time budget or earlier-red files not rerun, so no outstanding failure is carried forward. Its commands see only the change since that run's tree (through `{base}` and `{candidate}`), it reruns the tests that failed earlier, and `record` accepts it only on that chain. When checks are missing, configure the team's precheck. An explicit CI-only policy defers the check to the approved PR head.
 - `<skill>/bin/shepherd gate diff <manifest> --author <name>`, the roster review of the exact staged diff (rule 9).
 
 Each failure in a red precheck step is classified on its own (**Flaky tests**, stage 3). One that is the change's to fix is a required finding; its fix follows **Fixes after the review** below, and any delta carries the failing step and test names (never the raw log). One that is not follows **Flaky tests**. After a diff round with a failing seat, post a handoff (stage 2) before fixing.
@@ -161,12 +176,12 @@ Then, in order:
 `gate.ts record` approves a head whose only difference from the reviewed tree, or the closure's, is such test or generated files. A changed generated file counts only with its generator's own check on that exact tree: the precheck step the `generated` setting names must have run, not skipped, for the index, and for a head `record` runs that step itself, so the worktree must be clean at that commit.
 
 ### 5. CI
-Wait for the PR's checks, reading them at most once every five minutes with one `gh pr view <PR> --json headRefOid,statusCheckRollup`. Every check on the head must finish, and the required ones must be green; where the repository marks none as required, all of them count. A repository with no checks at all has nothing to wait for: say so in the PR and to the owner at stage 6. Each failure in a red check is classified on its own. One that is the change's to fix is fixed in the worktree (a merge or rebase of the base branch when it moved under the change): rerun the focused checks, push, and wait again. One whose cause lies outside the tree (a migration not yet applied where CI runs, a missing secret, an outage) goes to the owner with its evidence, and the outside fix and any rerun of CI are the owner's. One that is not the change's to fix follows **Flaky tests** (stage 3). Whether a fix goes to the reviewers follows **Fixes after the review** (stage 4). A red required check stays blocking until it clears.
+Wait for the PR's checks, reading them at most once every five minutes with one `gh pr view <PR> --json headRefOid,statusCheckRollup`. Every check on the head must finish, and the required ones must be green; where the repository marks none as required, all of them count. If no hosted check passes, CI-only mode blocks merge. With local checks, verify the completed precheck on that exact tree and report the missing hosted check. Each failure in a red check is classified on its own. One that is the change's to fix is fixed in the worktree (a merge or rebase of the base branch when it moved under the change): rerun the focused checks, push, and wait again. One whose cause lies outside the tree (a migration not yet applied where CI runs, a missing secret, an outage) goes to the owner with its evidence, and the outside fix and any rerun of CI are the owner's. One that is not the change's to fix follows **Flaky tests** (stage 3). Whether a fix goes to the reviewers follows **Fixes after the review** (stage 4). A red required check stays blocking until it clears.
 
 ### 6. Merge
 1. **Guards.** `gh pr view <PR> --json state,isDraft,baseRefName,headRefOid,labels`: the PR is open, not a draft, and targets the base branch. A hold a person asked for (a `hold` label, or a request on the PR or the ticket that nobody cancelled) stops the run; only a person lifts it. The required checks are green on that head.
 2. **Collisions and premise.** Search the ticket's PRs again: a merged sibling that covers the scope, or another open one, stops the merge. Reread the ticket: a scope-relevant edit since the plan goes back to the scope step.
-3. **Diff audit.** `gh pr diff <PR> --stat`. A whole file deleted, or a file with far more lines removed than added, that the plan does not name is shown to the owner before the merge: a squash would bake in whatever a rebase dropped.
+3. **Diff audit.** Read `gh pr view <PR> --json files`. Check each path, change type, additions and deletions against the plan. Show the owner any unexpected deletion before asking to merge.
 4. **The owner's word.** Ask the owner to approve the merge of the PR's head SHA (in Claude Code, with a push notification too). Go on only after their own message approves it. Your own text never counts, and any stricter rule the owner keeps (a confirmation codeword, for example) applies.
 5. **Merge through the gate.** From the worktree root run `<skill>/bin/shepherd gate merge <PR> --head <approved-commit-SHA> --approved "<the owner's words>"`. It merges only when all of this holds, and says which part does not:
    - the PR is open, not a draft, targets the base branch and carries no `hold` label;

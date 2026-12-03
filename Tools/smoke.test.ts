@@ -28,6 +28,8 @@ const FAIL = "BLOCKING: greet() drops the name it is given, a.ts:1\nRepair case:
 const reviewer = (name: string) => ({ family: name, runner: "command", model: name, effort: "high", minutes: 1, command: ["sh", "-c", 'cat "$FAKE/{model}"'] });
 const settings = {
 	simplify: null,
+	hooks: { implement: ["team/SKILL.md"], diff: ["team/SKILL.md"], ci: ["team/SKILL.md"], merge: ["team/SKILL.md"] },
+	precheck: { steps: [{ name: "greeting", run: 'node --experimental-strip-types --input-type=module -e \'import { greet } from "./a.ts"; if (greet("Ada") !== "hello Ada") process.exit(1)\'' }] },
 	plan: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
 	diff: { count: 2, seats: { gemini: null, codex: null, claude: null, a: reviewer("a"), b: reviewer("b") } },
 	decision: { after: { plan: 2, diff: 1 }, ceiling: 7, by: { command: ["sh", "-c", `cat >"$FAKE/decision-input"; echo '{"action":"review","reason":"the repair was checked on the failing input"}'`] } },
@@ -36,6 +38,8 @@ const settings = {
 it("carries a change from plan to approval on the settings' reviewers and decider", () => {
 	mkdirSync(repo, { recursive: true });
 	mkdirSync(fake);
+	mkdirSync(join(repo, "team"));
+	writeFileSync(join(repo, "team/SKILL.md"), "Read the greeting in a.ts and record what it returns.");
 	writeFileSync(join(repo, "shepherd.config.json"), JSON.stringify(settings));
 	writeFileSync(join(repo, "a.ts"), "export const greet = () => `hello`;\n");
 	expect(sh("git init -q -b main && git add -A && git -c user.name=t -c user.email=t@t commit -q -m base && git checkout -q -b ABC-1-demo").code).toBe(0);
@@ -71,15 +75,26 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(gate("proceed").out).toContain("the settings changed since plan run 1");
 	writeFileSync(join(root, "home/config.json"), "{}");
 	expect(gate("proceed").out).toContain("Plan: pass run 1 (a 38/40, b 38/40)");
+	const perform = (stage: string) => {
+		const next = JSON.parse(gate("hook " + stage).out);
+		expect(next.instructions).toStartWith("Read the greeting");
+		const observed = readFileSync(join(repo, "a.ts"), "utf8").trim();
+		const result = spawnSync(shepherd, ["gate", "hook", ...stage.split(" "), "--done", next.token, observed], { cwd: repo, env });
+		expect(result.status).toBe(0);
+	};
+	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok").out).toContain("gate hook implement");
+	perform("implement");
 
 	// The configured one-round cap applies even on the first failure. Then the next round needs a decision.
 	writeFileSync(join(repo, "a.ts"), "export const greet = (name: string) => `hello`;\n");
 	sh("git add -A");
 	seat("a", FAIL);
 	seat("b", PASS);
+	perform("diff");
 	const failed = gate("diff .shepherd/tmp/m.md --author claude --stale-ok");
 	expect(failed.code).toBe(0);
 	expect(failed.out).toContain("decide diff");
+	expect(sh(`${shepherd} precheck`).code).toBe(1);
 	expect(gate("clock gh-1-demo asked 10 repair").code).toBe(2);
 	writeFileSync(join(repo, ".shepherd/tmp/issue.json"), JSON.stringify({ identifier: "gh-1", description: "Fix greeting", state: { name: "In progress" } }));
 	const handoff = gate('handoff --issue .shepherd/tmp/issue.json --next "The owner said to wait until tomorrow."');
@@ -149,6 +164,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	const primary = join(repo, ".git/shepherd/diff-1-a.md");
 	writeFileSync(primary, "unreadable");
 	seat("a", PASS);
+	perform("diff");
 	const bought = gate("diff .shepherd/tmp/m.md --author claude --stale-ok --cap-decision 1");
 	expect(bought.out).toContain("gate: diff run 2");
 	expect(bought.code).toBe(0);
@@ -172,6 +188,29 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	sh("git -c user.name=t -c user.email=t@t commit -q -m change");
 	writeFileSync(join(repo, ".git/shepherd/diff-2-a.md"), "corrupt");
 	expect(gate("record --head HEAD").out).toContain("Approved: diff run 2");
+	const host = (checks: string) => {
+		writeFileSync(join(fake, "gh"), `#!/bin/sh
+case "$2" in
+view) if [ "$5" = "headRefOid" ]; then git rev-parse HEAD; else printf '{"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"%s","labels":[]}' "$(git rev-parse HEAD)"; fi ;;
+checks) echo '${checks}' ;;
+*) exit 1 ;;
+esac\n`);
+	};
+	const merge = () => gate("merge 1 --head " + sh("git rev-parse HEAD").out.trim() + " --approved yes");
+	host('[{"name":"test","bucket":"fail"}]');
+	expect(merge().out).toContain("gate hook ci --pr 1");
+	perform("ci --pr 1");
+	expect(gate("hook merge --pr 1").out).toContain("not green");
+	host('[{"name":"test","bucket":"pass"}]');
+	perform("merge --pr 1");
+	expect(gate("merge 1 --head " + sh("git rev-parse HEAD").out.trim()).code).toBe(2);
+	// Avoid external writes. Only the merge adapter is replaced, and it writes this fixture's exact head.
+	writeFileSync(join(root, "home/config.json"), JSON.stringify({ merge: { command: 'echo {sha} > "$FAKE/merged"' } }));
+	expect(merge().code).toBe(0);
+	expect(readFileSync(join(fake, "merged"), "utf8").trim()).toBe(sh("git rev-parse HEAD").out.trim());
+	sh("git -c user.name=t -c user.email=t@t commit --allow-empty -qm 'new head'");
+	expect(merge().out).toContain("gate hook ci --pr 1");
+	writeFileSync(join(root, "home/config.json"), "{}");
 	sh('git update-ref refs/heads/main $(git -c user.name=t -c user.email=t@t commit-tree "main^{tree}" -p main -m later)');
 	writeFileSync(join(root, "home/config.json"), JSON.stringify({ merge: { maxBehind: 0 } }));
 	const behind = gate("record --head HEAD");
