@@ -4,6 +4,7 @@
 	"plansDir": "docs/plans",
 	"tmpDir": ".shepherd/tmp",
 	"rules": [],
+	"hooks": {},
 	"authors": {
 		"claude": "anthropic",
 		"codex": "openai"

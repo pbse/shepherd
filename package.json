@@ -5,7 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"test": "bun test",
-		"test:node": "SHEPHERD_RUNTIME=node bun test Tools/smoke.test.ts",
+		"test:node": "SHEPHERD_RUNTIME=node bun test Tools/smoke.test.ts Tools/onboarding.test.ts",
 		"typecheck": "tsc --noEmit"
 	},
 	"devDependencies": {

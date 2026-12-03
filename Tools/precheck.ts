@@ -40,6 +40,8 @@ const dirty = () => git("status", "--porcelain").split("\n").filter((line) => li
 if (dirty()) refuse(`stage or remove these first, so the result is the reviewed tree's:\n${dirty()}`);
 const { precheck: settings } = loaded.config;
 const tests = settings.tests;
+if (!settings.steps.length && !tests && !settings.ciOnly)
+	refuse("configure precheck.steps or precheck.tests on the base branch, or set precheck.ciOnly to require a passing hosted check");
 const BUDGET_MS = settings.budgetMinutes * 60_000;
 // The environment every step runs in: this process's, with the settings' values over it; an empty value unsets one.
 const env: NodeJS.ProcessEnv = { ...process.env, ...settings.env };
@@ -199,7 +201,7 @@ async function run(name: string, command: string, planner = false): Promise<stri
 	return code === 0 ? out : undefined;
 }
 
-if (!settings.steps.length && !tests) console.log("precheck: no steps or tests in the settings (precheck.steps, precheck.tests); CI is the only check");
+if (settings.ciOnly) console.log("precheck: local checks deferred by policy. Merge requires a passing check on the PR head.");
 for (const step of settings.steps) await run(step.name, fill(step.run, refs));
 
 // Failing tests by name, and the log gate.ts compares with the base's; a failure no test explains is unattributed.
@@ -302,11 +304,12 @@ if (git("write-tree") !== tree || dirty()) {
 const red = results.filter((r) => r.status === "FAIL").map((r) => r.name);
 const ran = results.filter((r) => r.status !== "skip").length;
 const skipped = results.filter((r) => r.status === "skip").map((r) => `${r.name} (${r.reason})`);
+if (settings.ciOnly) skipped.push("local checks (CI only)");
 // What the start run left to CI was never run on this lineage either.
 if (from) for (const s of startRun.skipped ?? []) if (/files left to CI/.test(s) && !skipped.includes(s)) skipped.push(s);
 console.log(
-	`precheck: tree ${tree.slice(0, 10)}, ${ran - red.length}/${ran} ok, red: ${red.join("; ") || "none"}, ` +
+	`precheck: tree ${tree.slice(0, 10)}, ${settings.ciOnly ? "CI only" : `${ran - red.length}/${ran} ok`}, red: ${red.join("; ") || "none"}, ` +
 		`skipped: ${skipped.join("; ") || "none"}, ${Math.round((Date.now() - start) / 1000)}s`,
 );
-receipt({ red, failed, unattributed, log: existsSync(unitLog) ? unitLog : null, skipped, since: from ? startRun.start : undefined });
+receipt({ ran, red, failed, unattributed, log: existsSync(unitLog) ? unitLog : null, skipped, since: from ? startRun.start : undefined });
 process.exit(red.length ? 1 : 0);

@@ -4,9 +4,9 @@
 // another branch's settings. Call it from the worktree root.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { loadSettings, type Settings } from "./roster.ts";
@@ -31,7 +31,7 @@ const parse = (file: string, text: string) => {
 // The review policy in force, as one short hash, and what differs from the shipped defaults. Every receipt carries the
 // hash, so settings changed in the middle of a run (a lower bar, a dropped reviewer, a removed check) are refused until
 // the round is run again under them, and the pull request shows a policy that is weaker than the defaults.
-export function policyOf(config: Settings, defaults: Settings): { hash: string; changed: string[] } {
+export function policyOf(config: Settings, defaults: Settings, skillVersions: Record<string, string> = {}): { hash: string; changed: string[] } {
 	const view = (s: Settings) => ({
 		authors: s.authors,
 		plan: { ...s.plan, order: s.plan.order ?? Object.keys(s.plan.seats) },
@@ -41,6 +41,7 @@ export function policyOf(config: Settings, defaults: Settings): { hash: string; 
 		testFiles: s.testFiles,
 		generated: s.generated,
 		precheck: s.precheck,
+		...(Object.values(s.hooks).some(skills => skills.length) ? { hooks: s.hooks } : {}),
 	});
 	const sorted = (v: unknown): unknown =>
 		Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted((v as Record<string, unknown>)[k])])) : v;
@@ -52,12 +53,14 @@ export function policyOf(config: Settings, defaults: Settings): { hash: string; 
 	const [now, base] = [config, defaults].map((s) => leaves(sorted({ ...view(s), merge: { maxBehind: s.merge.maxBehind } }), ""));
 	// Named to three levels (`plan.seats.codex`), so one changed seat is one entry.
 	const changed = [...new Set([...now.keys(), ...base.keys()].filter((k) => now.get(k) !== base.get(k)).map((k) => k.split(".").slice(0, 3).join(".")))];
-	return { hash: createHash("sha256").update(JSON.stringify(sorted(view(config)))).digest("hex").slice(0, 10), changed };
+	const contents = Object.keys(skillVersions).length ? { ...view(config), skillVersions } : view(config);
+	return { hash: createHash("sha256").update(JSON.stringify(sorted(contents))).digest("hex").slice(0, 10), changed };
 }
 
-export function loadConfig(): { files: string[]; config: Settings; baseRef: string; policy: { hash: string; changed: string[] } } {
+export function loadConfig() {
 	const defaultsFile = join(SKILL_DIR, "shepherd.defaults.json");
 	const userFile = join(HOME, "config.json");
+	const machineFile = join(HOME, "machine.json");
 	const defaults = parse(defaultsFile, readFileSync(defaultsFile, "utf8"));
 	const user = existsSync(userFile) ? parse(userFile, readFileSync(userFile, "utf8")) : {};
 	// A repository with no such remote keeps its base branch locally.
@@ -71,7 +74,7 @@ export function loadConfig(): { files: string[]; config: Settings; baseRef: stri
 		const fork = git("merge-base", ref, "HEAD");
 		const shown = fork ? spawnSync("git", ["show", `${fork}:${REPO_FILE}`], { encoding: "utf8" }) : undefined;
 		const label = `${REPO_FILE} at ${ref} (${fork.slice(0, 10) || "no fork point"})`;
-		return shown?.status === 0 ? { label, repo: parse(label, shown.stdout) } : { label: `no ${label}`, repo: {} };
+		return { label: shown?.status === 0 ? label : `no ${label}`, present: shown?.status === 0, repo: shown?.status === 0 ? parse(label, shown.stdout) : {}, fork };
 	};
 	let found = at(start);
 	// The default branch's settings may name another base branch (a release branch): its settings are the ones in force.
@@ -79,11 +82,59 @@ export function loadConfig(): { files: string[]; config: Settings; baseRef: stri
 	const targetBase = user.base ?? found.repo.base ?? defaultBase;
 	const named = refOf(targetRemote, targetBase);
 	if (named !== start && git("rev-parse", "--verify", "-q", named)) found = at(named);
-	const config = loadSettings(defaults, { ...found.repo, remote: targetRemote, base: targetBase }, user);
+	if (!found.fork) throw new Error(`cannot find a shared commit with ${named}. Fetch the base branch and deepen a shallow clone before running Shepherd.`);
+	// A team may rely on defaults by omission. Even an empty committed config takes precedence over machine detection.
+	const useMachine = !found.present && existsSync(machineFile);
+	const machine = useMachine ? parse(machineFile, readFileSync(machineFile, "utf8")) : {};
+	const config = loadSettings(defaults, machine, { ...found.repo, remote: targetRemote, base: targetBase }, user);
 	const baseRef = refOf(config.remote, config.base);
 	if (!git("rev-parse", "--verify", "-q", baseRef))
 		throw new Error(`the base branch ${baseRef} does not exist here; fetch it, or set "base" and "remote" in ${userFile} ("remote": "" for a local branch)`);
-	return { files: [defaultsFile, found.label, ...(existsSync(userFile) ? [userFile] : [])], config, baseRef, policy: policyOf(config, loadSettings(defaults)) };
+	// Use the team's existing test entry point when nobody chose another check. Never execute it during discovery.
+	const choseChecks = [found.repo, user].some(layer => ["steps", "tests", "ciOnly"].some(key => Object.hasOwn(layer.precheck ?? {}, key)));
+	let testManager: string | undefined;
+	if (!choseChecks) {
+		const manifest = git("show", `${found.fork}:package.json`);
+		const pkg = manifest ? parse("base package.json", manifest) : undefined;
+		if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim()) {
+			const files = git("ls-tree", "--name-only", found.fork, "--", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json").split("\n").filter(Boolean);
+			const managers = new Set<string>(files.map(f => f.startsWith("bun.") ? "bun" : f.startsWith("pnpm") ? "pnpm" : f === "yarn.lock" ? "yarn" : "npm"));
+			const declared = typeof pkg.packageManager === "string" && /^(bun|npm|pnpm|yarn)@[^\s]+$/.exec(pkg.packageManager)?.[1];
+			if (declared) managers.add(declared);
+			if (managers.size <= 1 && (pkg.packageManager === undefined || declared)) {
+				testManager = [...managers][0] ?? "npm";
+				config.precheck.steps = [{ name: "package test", run: `${testManager} run test` }];
+			}
+		}
+	}
+	const hookFiles: Record<string, { source: string; instructions?: string }> = Object.create(null);
+	const versions: Record<string, string> = Object.create(null);
+	const paths = [...new Set(Object.values(config.hooks).flat())];
+	const repoPaths = paths.filter(path => !path.startsWith("~/"));
+	// One lightweight lookup of blob IDs for all repository skills. Read the body only when the agent needs it.
+	const entries = repoPaths.length ? git("ls-tree", "-lz", found.fork, "--", ...repoPaths).split("\0") : [];
+	const blobs = new Map(entries.map(entry => {
+		const [meta, path] = entry.split("\t");
+		return [path, meta.trim().split(/\s+/)];
+	}));
+	for (const path of paths) {
+		if (path.startsWith("~/")) {
+			const source = realpathSync(join(homedir(), path.slice(2)));
+			const rel = relative(git("rev-parse", "--show-toplevel"), source);
+			if (!rel.startsWith("../") && !isAbsolute(rel)) throw new Error(`hook ${path} points into this checkout. Use its repository path so the gate can pin it to the base.`);
+			const instructions = readFileSync(source, "utf8");
+			if (!instructions.trim()) throw new Error(`hook ${path} has no instructions`);
+			hookFiles[path] = { source, instructions };
+			versions[path] = createHash("sha256").update(instructions).digest("hex");
+		} else {
+			const [mode, type, oid, size] = blobs.get(path) ?? [];
+			if (!["100644", "100755"].includes(mode) || type !== "blob" || !(Number(size) > 0)) throw new Error(`hook ${path} needs a nonempty regular SKILL.md file on the base branch`);
+			hookFiles[path] = { source: `${found.fork}:${path}` };
+			versions[path] = oid;
+		}
+	}
+	return { files: [defaultsFile, ...(useMachine ? [machineFile] : []), found.label, ...(existsSync(userFile) ? [userFile] : [])], config, baseRef, hookFiles, testManager,
+		policy: policyOf(config, loadSettings(defaults), versions) };
 }
 
 // Working files (manifests, logs) stay out of every tree a round fingerprints and precheck checks: the settings' tmpDir

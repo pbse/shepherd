@@ -76,8 +76,8 @@ shepherd doctor
 ```
 
 - `install.sh` links the skill into Claude Code and Codex and puts `shepherd` on your PATH. It never overwrites anything, and `sh install.sh --uninstall` removes it.
-- `shepherd init` writes settings for the reviewer tools this machine actually has.
-- `shepherd doctor` checks the machine and the repository you are in, and tells you how to fix whatever is missing.
+- `shepherd init` detects available tools for repositories without a team configuration. A team configuration takes precedence over that detection.
+- Run `shepherd doctor` from the repository where you want to use Shepherd. In a desktop agent, use `shepherd doctor --author codex` or your configured author name.
 
 **You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. `git` and the GitHub CLI (`gh`), signed in. At least one reviewer tool from a different model family than the agent you write with (for example Codex if you write with Claude Code).
 
@@ -110,13 +110,15 @@ Everything a team might choose differently is a setting. Change only what you ne
 }
 ```
 
-You can also add any program as a reviewer, let another model run the show, or hand the decision to your own script. See **[docs/configuration.md](docs/configuration.md)** for every setting.
+Your team can plug an existing skill into pickup, plan, implementation, diff review, CI or merge. For example, add `{"hooks":{"merge":[".agents/skills/release-check/SKILL.md"]}}` to the team config. Shepherd runs that checklist on the reviewed commit before asking you to merge. An interrupted run resumes with the next unfinished skill. [Configure team skills](docs/configuration.md#run-your-teams-skills)
+
+You can also add a reviewer program or use your own decision command. [Configuration reference](docs/configuration.md)
 
 For steps only your repository has (a generator to rerun, a migration a person applies, a merge queue), add a `SHEPHERD.md` at its root.
 
 ## Defaults
 
-`shepherd init` adapts these to what your machine has. Whatever differs from them is listed in every pull request.
+In repositories without team settings, `shepherd init` adapts these defaults to your machine. Every pull request lists changes to the review policy.
 
 | | |
 |---|---|

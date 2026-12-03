@@ -4,9 +4,11 @@ Settings merge in this order, each a subset of the same JSON shape:
 
 1. `shepherd.defaults.json` in this repository, the defaults;
 2. `shepherd.config.json` at your repository's root, **as your base branch has it at the fork point**. Commit it to the base branch; an edit in a feature branch is reviewed like any other change and takes effect once merged. The base branch itself is found from your own file, else from the remote's default branch, never from the working copy;
-3. `~/.shepherd/config.json`, yours alone.
+3. `~/.shepherd/config.json`, your explicit personal overrides.
 
-An unknown key or an invalid value is refused with its path. `shepherd gate settings` prints the result, `shepherd gate roster` who would review, and `shepherd doctor` what is missing. `shepherd init` writes a first `~/.shepherd/config.json` for the reviewer tools this machine has.
+If the repository has no team file, step 2 uses the machine suggestions in `~/.shepherd/machine.json`. Even an empty team file selects the shipped team defaults. `shepherd init --force` refreshes only the machine file. Older versions wrote suggestions into the personal file. Review that file once after upgrading and remove any overrides you no longer want.
+
+An unknown key or an invalid value is refused with its path. `shepherd gate settings` shows the files in use. Run `shepherd doctor` in the target checkout to check hosting, reviewer tools, the decision command or credential, local checks and team skill files. The first real review verifies model access.
 
 The settings that shape a review (reviewers, the bar, the decider, the checks, what may change after review) are hashed into one **policy**. Every round records it. If the policy in force changes during a run, the next step refuses until the round is run again, and each pull request lists what differs from the defaults.
 
@@ -16,15 +18,35 @@ The settings that shape a review (reviewers, the bar, the decider, the checks, w
 | `plansDir` | `docs/plans` | Where the plan file is written and shipped. |
 | `tmpDir` | `.shepherd/tmp` | Working files; the gate keeps it ignored. |
 | `rules` | `[]` | Files every run and every reviewer reads, for example `["CONTRIBUTING.md", "REVIEW.md"]`. |
+| `hooks` | `{}` | Team skill files to run in order at pickup, plan, implement, diff, CI or merge. |
 | `authors` | `{"claude": "anthropic", "codex": "openai"}` | Who may orchestrate and write, and each one's model family. |
 | `plan`, `diff` | two reviewers each | `count`, optional `order`, and `seats`. `plan.bar` is the score each reviewer must give (38 of 40). |
 | `decision` | Jev, after 2, ceiling 5 | Who decides after failed rounds, and when. |
 | `simplify` | Ponytail | The simplicity pass each round requires; `null` turns it off. |
 | `tracker` | Linear | `kind`: `linear` or `github`; `states`: your names for started, review and done. |
 | `workspace` | `git worktree` | `create` and `remove` commands, with `{name}`, `{branch}`, `{path}`, `{baseRef}`, `{main}`. Add your install step here, for example `... && cd {path} && npm ci`. |
-| `precheck` | nothing | Local checks to run beside the diff review: `budgetMinutes`, `steps`, `tests`, and `env` (values set for every step; `""` unsets one, such as `"CI": ""`). |
+| `precheck` | package test script when available | Local checks beside diff review. Configure `steps` or `tests` for any stack. Set `ciOnly: true` to require a passing hosted check at merge. |
 | `testFiles`, `generated` | TypeScript test files, none | What may change after review without a new round. `"testFiles": []` sends every later change back to review. |
 | `merge` | `gh pr merge --squash`, 10 | `command`, with `{pr}` and `{sha}`; `maxBehind`: how many commits behind the base an approved head may be (`null` for no limit). |
+
+## Run your team's skills
+
+Commit your skill and its registration on the base branch. For example, put the team's release checklist in `.agents/skills/release-check/SKILL.md`, then add this to `shepherd.config.json`.
+
+```json
+{
+  "hooks": {
+    "pickup": [".agents/skills/scope-check/SKILL.md"],
+    "merge": [".agents/skills/release-check/SKILL.md"]
+  }
+}
+```
+
+Choose any of `pickup`, `plan`, `implement`, `diff`, `ci` and `merge`. Each list runs in order. A repository path uses the file on the base branch at the fork point. A personal installation can use an explicit path such as `~/.agents/skills/release-check/SKILL.md`; supported user directories are `.agents/skills`, `.claude/skills` and `.codex/skills`. The file must be readable on every machine using that configuration.
+
+Shepherd gives the active agent the skill text, its source and a token. The agent performs the work and records what it observed. A stopped run resumes at the first unfinished skill. For example, `shepherd gate hook merge --pr 42` gives the next release skill after the reviewed PR head passes its checks. Results stay in the worktree's `shepherd/receipts.jsonl` under its Git directory. These entries are the agent's account of what it did. Put a command in `precheck.steps` when you need Shepherd to execute it and enforce its exit status.
+
+Use pickup or implementation skills for preparation. Use plan and diff skills to inspect the candidate. A different tree invalidates that inspection. CI and merge skills inspect the open PR on its reviewed commit. Write a safe resume step for a skill with side effects. Access to services, release decisions and merge approval follow the calling stage's permissions.
 
 ## Who reviews
 
@@ -84,6 +106,10 @@ On GitHub Issues the started and review states are labels, and done closes the i
 
 ## Local checks
 
+With no explicit check, Shepherd looks for a nonempty `scripts.test` in the root package on the base branch. It uses the declared package manager or matching lockfile. It uses npm when neither exists. An ambiguous package manager or another stack needs an explicit command. For example, use `{"precheck":{"steps":[{"name":"unit","run":"python -m unittest discover -s tests"}]}}` for a Python project using unittest.
+
+For a repository that runs checks only on its host, set `{"precheck":{"ciOnly":true}}`. The PR can open, and the merge gate waits for at least one passing hosted check on that head. With local checks and no passing hosted checks, the gate requires a local run that executed checks for the exact tree and left nothing to CI.
+
 ```jsonc
 {
   "precheck": {
@@ -128,6 +154,7 @@ Everything runs through `shepherd`, on Bun or Node (set `SHEPHERD_RUNTIME=node` 
 |---|---|
 | `shepherd doctor`, `shepherd init` | Check this machine and repository; write first settings. |
 | `shepherd gate roster`, `settings`, `workspace <name>` | Who reviews and decides; the settings in force; a worktree's commands. |
+| `shepherd gate hook <stage> [--pr <number>]` | The next team skill or a completion marker. Supply the PR for CI and merge. |
 | `shepherd gate plan\|diff <manifest> --author <name>` | One review round. |
 | `shepherd gate proceed` | Record the plan decision: a pass, or the owner's override. |
 | `shepherd gate decide <stage> [evidence.json]` | The decision after failed rounds. |
