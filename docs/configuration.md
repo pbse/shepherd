@@ -12,6 +12,23 @@ An unknown key or an invalid value is refused with its path. `shepherd gate sett
 
 The settings that shape a review (reviewers, the bar, the decider, the checks, what may change after review) are hashed into one **policy**. Every round records it. If the policy in force changes during a run, the next step refuses until the round is run again, and each pull request lists what differs from the defaults.
 
+## First install
+
+Run the installer from the repository you want to use. It links Shepherd and runs `shepherd init`. For a links-only install, use `sh "$HOME/shepherd/install.sh" --links-only` and run setup later. Reinstalling keeps an existing profile. Run `shepherd doctor --author NAME` in each target repository to check its hosting, reviewers, credentials and checks.
+
+On a new machine, setup looks for installed reviewer programs, a Jev or OpenAI key, a Linear key, and GitHub Issues on the current repository. A Jev key alone selects the shipped Jev model. An OpenAI key still needs an explicit model name. When both trackers are available, setup asks which one you use. For a desktop author, pass `--author codex` or another configured author name. A smaller reviewer count requires agreement.
+
+Without a terminal, an unanswered choice exits with code 2 and instructions to resume. Setup writes the machine profile after all choices are settled. Scripts can pass the same flags to the installer or to `shepherd init`. For example:
+
+```sh
+shepherd init --decider jev --key-file "$HOME/.config/team/decisions.env" --tracker github
+shepherd init --decider-command my-decider --tracker linear --accept-reviewers
+```
+
+Use `--decider owner` to make the review decisions yourself. Use `--decider gpt-…` with your actual model name for OpenAI. A command with arguments, additional reviewer families and stage hooks use the existing configuration format below. Setup checks that a configured program is installed. The first actual review or decision verifies provider access.
+
+The installer, doctor and runtime read the named credential from the process environment first. With an explicit `decision.keyFile`, they then check that file. Otherwise they check `.env` in the target repository’s main checkout, then `.env` in `~/.shepherd` (or `SHEPHERD_HOME`). Use `TYPESAFE_API_KEY` for Jev, `OPENAI_API_KEY` for OpenAI and `LINEAR_API_KEY` for Linear. Supply file paths at a prompt. Setup saves only the choices and any explicit path.
+
 | Setting | Default | What it does |
 |---|---|---|
 | `base`, `remote` | `main`, `origin` | The branch changes merge into. `"remote": ""` uses a local branch. |

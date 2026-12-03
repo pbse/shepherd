@@ -4,9 +4,9 @@
 // another branch's settings. Call it from the worktree root.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { appendFileSync, createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseEnv } from "node:util";
 import { loadSettings, type Settings } from "./roster.ts";
@@ -57,7 +57,7 @@ export function policyOf(config: Settings, defaults: Settings, skillVersions: Re
 	return { hash: createHash("sha256").update(JSON.stringify(sorted(contents))).digest("hex").slice(0, 10), changed };
 }
 
-export function loadConfig() {
+export function loadConfig({ skipMachine = false } = {}) {
 	const defaultsFile = join(SKILL_DIR, "shepherd.defaults.json");
 	const userFile = join(HOME, "config.json");
 	const machineFile = join(HOME, "machine.json");
@@ -84,7 +84,7 @@ export function loadConfig() {
 	if (named !== start && git("rev-parse", "--verify", "-q", named)) found = at(named);
 	if (!found.fork) throw new Error(`cannot find a shared commit with ${named}. Fetch the base branch and deepen a shallow clone before running Shepherd.`);
 	// A team may rely on defaults by omission. Even an empty committed config takes precedence over machine detection.
-	const useMachine = !found.present && existsSync(machineFile);
+	const useMachine = !skipMachine && !found.present && existsSync(machineFile);
 	const machine = useMachine ? parse(machineFile, readFileSync(machineFile, "utf8")) : {};
 	const config = loadSettings(defaults, machine, { ...found.repo, remote: targetRemote, base: targetBase }, user);
 	const baseRef = refOf(config.remote, config.base);
@@ -133,7 +133,7 @@ export function loadConfig() {
 			versions[path] = oid;
 		}
 	}
-	return { files: [defaultsFile, ...(useMachine ? [machineFile] : []), found.label, ...(existsSync(userFile) ? [userFile] : [])], config, baseRef, hookFiles, testManager,
+	return { files: [defaultsFile, ...(useMachine ? [machineFile] : []), found.label, ...(existsSync(userFile) ? [userFile] : [])], teamFile: found.present, config, baseRef, hookFiles, testManager,
 		policy: policyOf(config, loadSettings(defaults), versions) };
 }
 
@@ -146,10 +146,7 @@ export function ignoreTmp(tmpDir: string) {
 	appendFileSync(join(info, "exclude"), `\n${tmpDir.replace(/\/+$/, "")}/\n`);
 }
 
-// A key from the environment, else from an env-format file: a new worktree has no .env of its own, the main checkout does.
-export async function readKey(name: string, envFile: string): Promise<string | undefined> {
-	if (process.env[name]?.trim()) return process.env[name]?.trim();
-	if (!existsSync(envFile)) return undefined;
+async function keyFromFile(name: string, envFile: string): Promise<string | undefined> {
 	const input = createReadStream(envFile);
 	const lines = createInterface({ input, crlfDelay: Infinity });
 	try {
@@ -161,5 +158,18 @@ export async function readKey(name: string, envFile: string): Promise<string | u
 		input.destroy();
 	}
 }
-// The main checkout, where the repository's .env lives.
-export const mainCheckout = () => join(git("rev-parse", "--path-format=absolute", "--git-common-dir"), "..");
+
+// An explicit key file pins the source after the environment. With no pin, prefer the target repository to the machine.
+export async function readKey(name: string, keyFile?: string): Promise<string | undefined> {
+	if (process.env[name]?.trim()) return process.env[name]?.trim();
+	const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+	const repo = common && dirname(common);
+	const files = keyFile
+		? [isAbsolute(keyFile) ? keyFile : repo && resolve(repo, keyFile)]
+		: [repo && join(repo, ".env"), join(HOME, ".env")];
+	for (const file of files) {
+		if (!file || !statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+		const value = await keyFromFile(name, file);
+		if (value) return value;
+	}
+}

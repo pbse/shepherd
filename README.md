@@ -74,12 +74,12 @@ Start in the Git repository where you want to use Shepherd. Keep the Shepherd cl
 git clone https://github.com/pbse/shepherd "$HOME/shepherd"
 sh "$HOME/shepherd/install.sh"
 export PATH="$HOME/.local/bin:$PATH"
-shepherd init
 shepherd doctor
 ```
 
 - `install.sh` links the skill into Claude Code and Codex and creates `~/.local/bin/shepherd`. If your shell does not already include `~/.local/bin` on its PATH, add the `export` line above to your shell startup file so the command works in new terminals. To remove the links, run `sh "$HOME/shepherd/install.sh" --uninstall`.
-- `shepherd init` detects available tools for repositories without a team configuration. A team configuration takes precedence over that detection.
+- The installer runs `shepherd init`. It checks the reviewer tools, decision credentials and ticket tracker. If it needs a choice, it asks in the terminal. For example, a machine with one independent reviewer needs your agreement to use one. Existing team and personal settings take precedence.
+- For use across repositories, Shepherd can read an existing private env file such as `~/.shepherd/.env`. A custom program can make review decisions. Scripts and desktop agents can pass setup choices as flags. [Setup options](docs/configuration.md#first-install)
 - Run `shepherd doctor` from the repository where you want to use Shepherd. In a desktop agent, use `shepherd doctor --author codex` or your configured author name.
 
 **You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. `git` and the GitHub CLI (`gh`), signed in. At least one reviewer tool from a different model family than the agent you write with (for example Codex if you write with Claude Code).

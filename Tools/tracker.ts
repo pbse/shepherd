@@ -6,11 +6,10 @@
 //   bun <skill>/Tools/tracker.ts state <ID> <started|review|done>
 //   bun <skill>/Tools/tracker.ts assign <ID>                 to the signed-in user
 //   bun <skill>/Tools/tracker.ts create <title> <body-file> [--label <name>] [--team <key>]
-// Linear reads LINEAR_API_KEY from the environment, else from the main checkout's .env; GitHub Issues uses gh.
+// Linear uses Shepherd's credential lookup; GitHub Issues uses gh.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { loadConfig, mainCheckout, readKey } from "./config.ts";
+import { loadConfig, readKey } from "./config.ts";
 
 function die(why: string): never {
 	console.error(`tracker: ${why}`);
@@ -26,8 +25,8 @@ const body = (file: string | undefined) => (file && existsSync(file) ? readFileS
 const stateName = (key: string) => tracker.states[key as keyof typeof tracker.states] ?? die("the state is started, review or done");
 
 async function linear(query: string, variables: object = {}) {
-	const key = await readKey("LINEAR_API_KEY", join(mainCheckout(), ".env"));
-	if (!key) die("LINEAR_API_KEY is not set in the environment or the main checkout's .env");
+	const key = await readKey("LINEAR_API_KEY");
+	if (!key) die("Set LINEAR_API_KEY in the environment, the main checkout's .env, or Shepherd's machine .env.");
 	const reply = await fetch("https://api.linear.app/graphql", {
 		method: "POST",
 		headers: { Authorization: key, "Content-Type": "application/json" },

@@ -163,8 +163,8 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 	};
 }
 
-// The service's key: from the environment, else from an env-format file (the main checkout's .env unless decision.keyFile names one).
-export const decisionKey = (model: string, envFile: string) => readKey(model.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY", envFile);
+export const decisionKeyName = (model: string) => model.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY";
+export const decisionKey = (model: string, keyFile?: string) => readKey(decisionKeyName(model), keyFile);
 
 // One order's reading of a choice answer: the distribution over exactly the offered options, its unique winner, its margin.
 type Reading = { probabilities: Record<string, number>; winner: string; margin: number };
