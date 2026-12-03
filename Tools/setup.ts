@@ -4,7 +4,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { HOME, loadConfig, mainCheckout, readKey, SKILL_DIR } from "./config.ts";
 import { expectedSeats, loadSettings, type Settings } from "./roster.ts";
 
@@ -88,7 +88,7 @@ if (verb === "init") {
 			const by = config.decision.by;
 			if (typeof by === "string" && by !== "owner") {
 				const name = by.startsWith("gpt-") ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY";
-				const key = await readKey(name, join(mainCheckout(), config.decision.keyFile ?? ".env"));
+				const key = await readKey(name, resolve(mainCheckout(), config.decision.keyFile ?? ".env"));
 				line(!!key, `decider ${by} credential configured`, `set ${name} for automatic decisions, or explicitly choose "owner"`);
 			} else if (typeof by === "string") line(true, "decider: you");
 			else line(has(by.command[0]), `decider: ${by.command[0]}`, "install the configured decision command");

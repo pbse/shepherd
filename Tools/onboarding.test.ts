@@ -106,6 +106,19 @@ it("reports missing hosting, checks and a missing command decider without callin
 	expect(p.cli("precheck").out).toContain("configure precheck");
 });
 
+it("finds the Jev credential file outside the repository and reports when it is missing", () => {
+	const p = project();
+	expect(p.cli("init").code).toBe(0);
+	const keyFile = join(p.home, "test credentials.env");
+	writeFileSync(join(p.home, "config.json"), JSON.stringify({ decision: { by: "jev-1.13.0", keyFile } }));
+	const doctor = () => p.cli("doctor", "--author", "codex").out;
+	expect(doctor()).toMatch(/FAIL +decider jev-1\.13\.0 credential configured/);
+	writeFileSync(keyFile, "TYPESAFE_API_KEY=fixture-only\n");
+	const ready = doctor();
+	expect(ready).toMatch(/ok +decider jev-1\.13\.0 credential configured/);
+	expect(ready).not.toContain("fixture-only");
+});
+
 it("uses the team's package manager and refuses to infer checks from an empty test or unrelated history", () => {
 	const p = project();
 	const pkg = join(p.root, "package.json");
