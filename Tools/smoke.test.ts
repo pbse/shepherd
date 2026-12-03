@@ -23,7 +23,7 @@ const gate = (args: string) => sh(`${shepherd} gate ${args}`);
 const seat = (name: string, review: string) => writeFileSync(join(fake, name), review);
 const PASS = "Could not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
 const PLAN_PASS = "Could not verify: none\nSCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 9, Proof of outcome 9\nBLOCKING: 0\nVERDICT: PASS\n";
-const FAIL = "BLOCKING: greet() drops the name it is given, a.ts:1\nCould not verify: none\nBLOCKING: 1\nVERDICT: FAIL\n";
+const FAIL = "BLOCKING: greet() drops the name it is given, a.ts:1\nRepair case: {\"input\":\"one name\",\"at\":\"greeting\",\"before\":\"hello\",\"expected\":\"hello Ada\"}\nCould not verify: none\nBLOCKING: 1\nVERDICT: FAIL\n";
 
 const reviewer = (name: string) => ({ family: name, runner: "command", model: name, effort: "high", minutes: 1, command: ["sh", "-c", 'cat "$FAKE/{model}"'] });
 const settings = {
@@ -51,6 +51,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(roster.out).toContain("decision: command:sh after 2/1 failed rounds");
 	sh("git checkout -q shepherd.config.json");
 
+	expect(gate('review-instruction diff advance "one checked repair"').code).toBe(0);
 	// Plan round and its decision.
 	mkdirSync(join(repo, "docs/plans"), { recursive: true });
 	mkdirSync(join(repo, ".shepherd/tmp"), { recursive: true });
@@ -94,13 +95,15 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(capped.out).toContain("diff runs 1 failed");
 
 	// The decider is the settings' command: the template, the evidence, its pick.
-	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --more-rounds "one repair"').out).toContain("--repair-checks");
+	expect(gate("clock gh-1-demo answered 21").code).toBe(0);
+	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --more-rounds "yes to the fixture"').out).toContain("decide diff");
+	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --more-rounds "one checked repair"').out).toContain("--repair-checks");
 	const template = JSON.parse(gate("decide diff --stale-ok").out);
 	expect(Object.keys(template.findings)).toEqual(["a 1"]);
 	template.previous = "Added the parameter";
 	Object.assign(template.findings["a 1"], { kind: "repair", evidence: "greet('x') returns hello", next: "Interpolate the name and check greet('x')" });
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
-	const original = { input: "one name", expected: "hello Ada", observed: "hello Ada" };
+	const original = { before: "hello", input: "one name", expected: "hello Ada", observed: "hello Ada" };
 	const neighbor = { input: "another name", expected: "hello Lin", observed: "wrong name" };
 	const finding = template.findings["a 1"];
 	const resultFile = join(repo, ".shepherd/tmp/result.json");
@@ -111,8 +114,12 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("private-context");
 	expect(existsSync(join(fake, "decision-input"))).toBe(false);
 	expect(askFromOther("11", "repair").status).toBe(0);
+	expect(gate('review-instruction diff 21 "yes to the fixture"').code).toBe(2);
+	expect(gate("clock gh-1-demo answered 11").code).toBe(0);
+	expect(gate('review-instruction diff 11 "review the greeting"').code).toBe(0);
+	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --more-rounds "review the greeting"').out).toContain("--repair-checks");
 	finding.kind = "repair";
-	finding.checks = { reference: "local-evidence-marker", original, neighbor: { ...neighbor, observed: neighbor.expected, result: { file: "result.json", path: ["greeting"] } } };
+	finding.checks = { at: "greeting", reference: "local-evidence-marker", original, neighbor: { ...neighbor, observed: neighbor.expected, result: { file: "result.json", path: ["greeting"] } } };
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
 	const mismatch = gate("decide diff .shepherd/tmp/cap.json --stale-ok");
 	expect(mismatch.code).toBe(2);
@@ -125,6 +132,9 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	writeFileSync(probe, 'console.log("hello " + process.argv[2])');
 	saveResult(spawnSync(process.execPath, [probe, "Lin"], { encoding: "utf8" }).stdout.trim());
 	writeFileSync(join(repo, ".shepherd/tmp/cap.json"), JSON.stringify(template));
+	writeFileSync(join(repo, ".shepherd/tmp/proof.json"), JSON.stringify({ run: 1, findings: template.findings }));
+	expect(gate('diff .shepherd/tmp/m.md --author claude --stale-ok --repair-checks .shepherd/tmp/proof.json --more-rounds "yes to the fixture"').out).toContain("decide diff");
+	expect(existsSync(join(fake, "decision-input"))).toBe(false);
 	expect(gate("decide diff .shepherd/tmp/cap.json --stale-ok").out).toContain("Cap decision: diff after run 1, command:sh (model), review: the repair was checked on the failing input");
 
 	expect(askFromOther("22", "repair").stderr).toContain("--cap-decision 1");
@@ -226,6 +236,10 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(sh(`git worktree add -q -b ${delivery} "${work}" main`).code).toBe(0);
 	mkdirSync(join(work, ".shepherd/tmp"), { recursive: true });
 	writeFileSync(join(work, ".shepherd/tmp/plan.md"), "Review the greeting plan.");
+	const local = (...args: string[]) => spawnSync(shepherd, ["gate", ...args], { cwd: work, env, encoding: "utf8" });
+	expect(local("review-instruction", "plan", "advance", "one checked repair").status).toBe(0);
+	mkdirSync(join(work, "docs/plans"), { recursive: true });
+	writeFileSync(join(work, "docs/plans/gh-27.md"), "# Plan\n\n## Acceptance criteria\n1. Keep the name. (kept)\n");
 	const failedPlan = PLAN_PASS.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: misses the caller\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL");
 	seat("a", failedPlan);
 	seat("b", PLAN_PASS);
@@ -247,4 +261,10 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(gate(`clock ${delivery} asked 17 repair`).code).toBe(2);
 	appendFileSync(receipt, JSON.stringify({ ...referral, run: 2 }) + "\n");
 	expect(gate(`clock ${delivery} asked 18 repair`).code).toBe(0);
+	const launch = (...args: string[]) => local("plan", ".shepherd/tmp/plan.md", "--author", "claude", "--stale-ok", ...args);
+	expect(launch("--more-rounds", "one checked repair", "--reread").status).toBe(2);
+	expect(local("review-instruction", "plan", "direct", "read the same plan again", "--reread").status).toBe(0);
+	expect(launch("--more-rounds", "read the same plan again", "--reread").stdout).toContain("gate: plan run 3");
+	expect(launch("--more-rounds", "one checked repair").status).toBe(2);
+	expect(launch("--more-rounds", "read the same plan again", "--reread").status).toBe(2);
 }, 120_000);

@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import { fileURLToPath } from "node:url";
-import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairProblem, type CapPacket } from "./cap-decision.ts";
+import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairCase, repairProblem, type CapPacket } from "./cap-decision.ts";
 import { HOME, ignoreTmp, loadConfig, SKILL_DIR } from "./config.ts";
 import {
 	AXES,
@@ -45,6 +45,7 @@ import {
 	checksVerdict,
 	countCheck,
 	timingSummary,
+	answeredRepair,
 	canReread,
 	countedRounds,
 	failedAnyway,
@@ -186,6 +187,7 @@ const READ_ONLY =
 // Also ahead of every manifest, so every round, full or delta, answers in one shape (rule 5).
 const CONTRACT = [
 	"An optional release check can be dropped. For a check needed by an agreed criterion, compare a known failure with its correction at the earliest available stage. If that is after release, verify both expected results and an owned, dated readback.",
+	'Under each BLOCKING finding write exactly one unquoted line: Repair case: {"input":"the failing input","at":"the result being checked","before":"what the original does","expected":"what it should do"}. For a wording defect name the displayed text. For a behavior defect name the result at the affected decision.',
 	"Open each finding's line with BLOCKING or NOTE. BLOCKING: the change is wrong or misses a named acceptance criterion: name the criterion or premise, the concrete input (the ticket, a production row, an existing caller or a fixture), what happens and what should, and a path:line. Everything else is a NOTE: an edge case without such an input, anything about tests, a simplification, a refactor, style, and a sentence that restates a rule stated correctly elsewhere, unless following that sentence would build something different.",
 	"For a deferred outcome, block only if a concrete case shows that the proposed check cannot run, can pass a broken result, or can reject a correct result. Name that case. Record execution details and the future result on the owning follow-up. A wording or checklist preference is a NOTE.",
 	"Name each BLOCKING finding's class as one rule every path must meet, so that enforcing the rule closes every case (for example: the person written is the person previewed, compared by id under the lock). Check the rule against every path the change has (callers, readers, input forms): list the paths you checked, and mark each one that breaks it, not only the first.",
@@ -515,13 +517,17 @@ function deltaInput(stage: string, base: string, tree: string) {
 	return { text, receipt: { from: prev.run, lines: text.split("\n").length, changed: changedLines(from, tree), full: changedLines(base, tree) } };
 }
 
-function planCriteria(base: string, tree: string, rows: any[]) {
+function reviewCriteria(base: string, tree: string, rows: any[]) {
 	const paths = git(["diff", "--name-only", "--no-renames", base, tree, "--", cfg.plansDir]).split("\n").filter(planDoc);
 	const path = splitOf(rows)?.plan ?? (paths.length === 1 ? paths[0] : undefined);
-	if (!path) return refuse("cannot identify one reviewed plan; ask the owner");
+	if (!path) return;
 	const criteria = criteriaOf(git(["show", `${tree}:${path}`]).split("\n"));
-	if (!criteria) return refuse("the reviewed plan has no acceptance criteria");
+	if (!criteria) return;
 	return { text: criteria, hash: createHash("sha256").update(`${path}\n${criteria}`).digest("hex") };
+}
+
+function planCriteria(base: string, tree: string, rows: any[]) {
+	return reviewCriteria(base, tree, rows) ?? refuse("cannot identify the reviewed plan and its acceptance criteria");
 }
 
 function reserveCap(name: string) {
@@ -581,10 +587,11 @@ function reviewFindings(last: any) {
 		if (!text) return;
 		const found = blockingFindings(text);
 		for (const [i, issue] of found.entries()) {
+			const source = repairCase(issue);
 			const example = { input: "", expected: "", observed: "" };
 			findings[`${seat.seat} ${i + 1}`] = {
 				issue: issue.trim(), kind: "", evidence: "", next: "",
-				checks: { reference: "", original: { ...example }, neighbor: { ...example } }
+				checks: { reference: "", at: source?.at ?? "", original: { input: source?.input ?? "", before: source?.before ?? "", expected: source?.expected ?? "", observed: "" }, neighbor: { ...example } }
 			};
 		}
 	}
@@ -612,6 +619,67 @@ const countsForRoute = (r: any) => r.kind === "gate" && (failedAnyway(r) || coun
 function currentReviewRoute(rows: any[]) {
 	const last = rows.findLast(countsForRoute);
 	return last && reviewRoute(rows, last.stage);
+}
+
+const eligibleSource = (rows: any[], stage: Stage) => capSource(rows, stage, author => {
+	const seats = expectedSeats(cfg, stage, author);
+	return Array.isArray(seats) ? seats : undefined;
+}, perStage(cfg.decision.after, stage));
+
+function reviewInstruction([stage, source, quote, ...rest]: string[]) {
+	const words = quote?.replace(/\s+/g, " ").trim();
+	if ((stage !== "plan" && stage !== "diff") || !/^(advance|direct|\d{1,9})$/.test(source) || !words || (rest.length && (rest.length !== 1 || rest[0] !== "--reread" || source === "advance")))
+		refuse('usage: review-instruction <plan|diff> <advance|direct|repair-question-id> "<owner words>"');
+	const rows = read();
+	const run = capRuns(rows, stage, perStage(cfg.decision.after, stage))?.at(-1);
+	const failed = rows.findLast(r => r.kind === "gate" && r.stage === stage && r.run === run);
+	const route = reviewRoute(rows, stage);
+	if ((!failed || !route) && source !== "advance") refuse("no current capped review for that instruction");
+	if (source === "advance" && failed && !eligibleSource(rows, stage)) refuse("this review needs an owner decision");
+	if (failed && !route) refuse("this review is no longer current");
+	if (source !== "advance" && source !== "direct") {
+		const events = history().filter(r => r.repo === REPO)
+			.filter(r => r.worktree === basename(process.cwd()) && r.kind === "clock" && r.id === source);
+		const referral = rows.findLast(r => ["cap", "refusal"].includes(r.kind) && r.stage === stage && r.run === run);
+		if (!route?.owner || !answeredRepair(events, referral?.end ?? referral?.start))
+			refuse("use the answered review question for this round; permission for an operation applies only to that operation");
+	}
+	const base = forkPoint();
+	const tree = failed?.tree ?? fingerprint();
+	const row = { kind: "review-instruction", stage, source, words, run, tree: failed?.tree, base, start: Date.now(),
+		reread: rest.includes("--reread"), planDecision: rows.findLast(r => r.kind === "decision")?.start, criteria: reviewCriteria(base, tree, rows)?.hash };
+	appendFileSync(receipts, JSON.stringify(row) + "\n");
+	console.log(`Recorded one ${stage} review instruction.`);
+}
+
+function hasInstruction(rows: any[], stage: Stage, words: string, failed: any, base: string, tree: string, reread: boolean) {
+	const grant = rows.findLast(r => r.kind === "review-instruction" && r.stage === stage && r.words === words);
+	const route = reviewRoute(rows, stage);
+	if (!grant || grant.base !== base || failed.base !== base || !route || grant.reread !== reread) return false;
+	if (/^\d+$/.test(grant.source) && !route.owner) return false;
+	const after = rows.slice(rows.indexOf(grant) + 1);
+	if (grant.run !== undefined) {
+		if (grant.run !== failed.run || grant.tree !== failed.tree) return false;
+	} else {
+		const next = after.find(r => r.kind === "gate" && r.stage === stage &&
+			eligibleSource(rows.slice(0, rows.indexOf(r) + 1), stage)?.run === r.run);
+		if (!next || next.run !== failed.run || next.tree !== failed.tree) return false;
+	}
+	const decisions = after.filter(r => r.kind === "decision");
+	if (decisions.length && !(stage === "diff" && grant.planDecision === undefined && decisions.length === 1)) return false;
+	const firstPlan = rows.find(r => r.kind === "gate" && r.stage === "plan" && countedRounds([r], "plan").length);
+	const criteria = grant.criteria ?? (firstPlan && reviewCriteria(firstPlan.base, firstPlan.tree, rows)?.hash);
+	if (stage === "diff") {
+		const plan = rows.findLast(r => r.kind === "decision");
+		if (!plan || plan.start !== failed.decision) return false;
+		if (plan.outcome === "split") {
+			if (!splitMatches(plan, base, tree)) return false;
+		} else {
+			const round = rows.findLast(r => r.kind === "gate" && r.stage === "plan" && r.run === plan.run);
+			if (!round || criteria !== reviewCriteria(round.base, round.tree, rows)?.hash) return false;
+		}
+	}
+	return !!criteria && criteria === reviewCriteria(base, failed.tree, rows)?.hash && criteria === reviewCriteria(base, tree, rows)?.hash;
 }
 
 function clockEvent([delivery, event, id, reason, ...extra]: string[]) {
@@ -696,7 +764,7 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	try { options = capOptions(packet, findings, promise.text, stage, last.seats.some((s: any) => s.unverified) || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run), cfg.tmpDir); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
 	const items = Object.values(packet.findings);
 	if (Object.keys(options).length === 1) {
-		preflight.reason = items.some(i => i.kind === "private") ? "private-context" : items.some(i => i.kind === "owner") ? "product-choice" : "unchecked-repair";
+		preflight.reason = items.some(i => i.kind === "private") ? "private-context" : items.some(i => i.kind === "owner") ? "product-choice" : items.some(i => i.kind !== "optional" && !repairCase(i.issue)) ? "unreadable-review" : "unchecked-repair";
 		return refuse(preflight.reason === "unchecked-repair" ? repairProblem(packet.findings) ?? "Check the required repair before retrying." : preflight.reason + "; ask the owner locally");
 	}
 	preflight.reason = "stale-skill";
@@ -767,7 +835,8 @@ async function round(stage: string, file: string, args: string[]) {
 	// The user's cap (SKILL.md rule 8): after two failing rounds in a row at a stage, the next runs only on their words.
 	const moreRounds = flag(args, "--more-rounds")?.replace(/\s+/g, " ").trim();
 	if (args.includes("--more-rounds") && (!moreRounds || moreRounds.startsWith("--"))) refuse('--more-rounds needs the user\'s words: --more-rounds "<their words>"');
-	const capped = capRuns(read(), stage, perStage(cfg.decision.after, stage as Stage));
+	const rows = read();
+	const capped = capRuns(rows, stage, perStage(cfg.decision.after, stage as Stage));
 	if (!moreRounds && capped && !args.includes("--cap-decision"))
 		refuse(`${stage} runs ${capped.join(" and ")} failed. ${reviewRoute(read(), stage)?.next ?? "Read the current plan decision."}`);
 	const skill = skillIdentity(args);
@@ -776,13 +845,17 @@ async function round(stage: string, file: string, args: string[]) {
 	let rereadOf: number | undefined;
 	let proof: { run: number; findings: CapPacket["findings"] } | undefined;
 	if (capped && moreRounds) {
-		const failed = read().find(r => r.kind === "gate" && r.stage === stage && r.run === capped.at(-1));
+		const failed = rows.find(r => r.kind === "gate" && r.stage === stage && r.run === capped.at(-1));
+		const reread = args.includes("--reread");
+		if (!hasInstruction(rows, stage, moreRounds, failed, base, tree, reread)) refuse(reviewRoute(read(), stage)?.next ?? "Use the current review decision.");
+		if (failed.author !== author || args.includes("--waive")) refuse("use the same author and every reviewer for this repair");
 		const findings = reviewFindings(failed);
 		const path = flag(args, "--repair-checks");
-		if (!findings) {
-			if (!canReread(failed, base, tree, author, args)) refuse("a repair needs its original evidence. Restore the saved review or return to its exact tree for a full owner-authorized reread with every configured reviewer");
+		if (!findings || (reread && Object.values(findings).some(item => !repairCase(item.issue)))) {
+			if (!reread || path || failed.policy !== POLICY.hash || !canReread(failed, base, tree, author, args)) refuse("a repair needs its original evidence. Restore the saved review or return to its exact tree for a full owner-authorized reread with every configured reviewer");
 			rereadOf = failed.run;
 		} else {
+			if (reread) refuse("the original review is available; check the repair it names");
 			if (!path) refuse("supply --repair-checks with this completed local template:\n" + JSON.stringify({ run: failed.run, findings }, null, 2));
 			try {
 				proof = { run: failed.run, findings: ownerRepairProof(JSON.parse(readFileSync(path, "utf8")), failed.run, findings, cfg.tmpDir) };
@@ -837,7 +910,8 @@ async function round(stage: string, file: string, args: string[]) {
 	const calls = resolved as Call[];
 	const run = Math.max(0, ...read().filter((r) => r.kind === "gate" && r.stage === stage).map((r) => r.run)) + 1;
 	const promptFile = join(dir, `${stage}-${run}-prompt.md`);
-	if (cap) reserveCap(`cap-${stage}-${cap.run}.used`);
+	const reservedRun = cap?.run ?? (moreRounds && capped ? capped.at(-1) : undefined);
+	if (reservedRun !== undefined) reserveCap(`cap-${stage}-${reservedRun}.used`);
 	writeFileSync(promptFile, prompt);
 	if (proof) {
 		const row = { kind: "repair-proof", stage, forRun: run, tree, base, start: Date.now(), ...proof };
@@ -852,7 +926,7 @@ async function round(stage: string, file: string, args: string[]) {
 	};
 	// Each seat's finished attempts and the one running, so a stop still records what ran (the round stays unapprovable).
 	const progress = new Map(calls.map((c) => [c.seat, { attempts: [] as any[], live: undefined as Parameters<typeof cut>[0] }]));
-	const releaseCap = () => cap && rmSync(join(dir, `cap-${stage}-${cap.run}.used`), { force: true });
+	const releaseCap = () => reservedRun !== undefined && rmSync(join(dir, `cap-${stage}-${reservedRun}.used`), { force: true });
 	recordCancel = () => {
 		receipt({
 			void: false,
@@ -1460,6 +1534,7 @@ function merge(args: string[]) {
 const [command, ...rest] = process.argv.slice(2);
 if (command === "record") record(rest);
 else if (command === "decide") await decide(rest[0], rest[1]?.startsWith("--") ? undefined : rest[1], rest);
+else if (command === "review-instruction") reviewInstruction(rest);
 else if (command === "clock") clockEvent(rest);
 else if (command === "cap-report") {
 	const rows = history().filter(r => r.repo === REPO);
