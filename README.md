@@ -68,14 +68,17 @@ flowchart LR
 
 ## Install
 
+Start in the Git repository where you want to use Shepherd. Keep the Shepherd clone in its own folder.
+
 ```bash
-git clone https://github.com/pbse/shepherd ~/shepherd
-sh ~/shepherd/install.sh
+git clone https://github.com/pbse/shepherd "$HOME/shepherd"
+sh "$HOME/shepherd/install.sh"
+export PATH="$HOME/.local/bin:$PATH"
 shepherd init
 shepherd doctor
 ```
 
-- `install.sh` links the skill into Claude Code and Codex and puts `shepherd` on your PATH. It never overwrites anything, and `sh install.sh --uninstall` removes it.
+- `install.sh` links the skill into Claude Code and Codex and creates `~/.local/bin/shepherd`. If your shell does not already include `~/.local/bin` on its PATH, add the `export` line above to your shell startup file so the command works in new terminals. To remove the links, run `sh "$HOME/shepherd/install.sh" --uninstall`.
 - `shepherd init` detects available tools for repositories without a team configuration. A team configuration takes precedence over that detection.
 - Run `shepherd doctor` from the repository where you want to use Shepherd. In a desktop agent, use `shepherd doctor --author codex` or your configured author name.
 
