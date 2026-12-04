@@ -335,6 +335,7 @@ it("reads an upstream issue when gh defaults to the fork", () => {
 	mkdirSync(p.home, { recursive: true });
 	writeFileSync(join(p.home, "config.json"), JSON.stringify({ github: { issueRepository: "tracker/work", pushRemote: "origin" } }));
 	expect(JSON.parse(p.cli("gate", "hosting").out)).toMatchObject({ repository: "team/demo", issueRepository: "tracker/work", pushRemote: "origin", pushRepository: "writer/demo" });
+	expect(existsSync(join(p.root, ".git/shepherd"))).toBe(false);
 	expect(JSON.parse(p.cli("tracker", "issue", "42").out).url).toBe("https://github.com/tracker/work/issues/42");
 	writeFileSync(join(p.home, "config.json"), JSON.stringify({ github: { repository: "writer/demo" } }));
 	expect(p.cli("tracker", "issue", "42").code).not.toBe(0);

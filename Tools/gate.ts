@@ -122,7 +122,7 @@ const forkPoint = (ref = "HEAD") => git(["merge-base", BASE, ref]);
 // The main checkout, which names the repository in the user-level history.
 const COMMON = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 const REPO = dirname(COMMON);
-const observational = ["clock", "cap-report"].includes(process.argv[2]);
+const observational = ["clock", "cap-report", "hosting"].includes(process.argv[2]);
 if (!observational) ignoreTmp(cfg.tmpDir);
 const dir = join(git(["rev-parse", "--absolute-git-dir"]), "shepherd");
 if (!observational) mkdirSync(dir, { recursive: true });
