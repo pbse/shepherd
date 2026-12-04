@@ -299,24 +299,30 @@ const REASK = "Your previous answer below was refused. Reopen the required plan 
 
 
 // What each runner lists, read once per command; Claude lists nothing, and its CLI resolves an alias to the newest.
-const listings = new Map<Runner, ReturnType<typeof codexListing> | { error: string }>();
-function listing(runner: Runner) {
-	if (runner === "claude" || runner === "command" || listings.has(runner)) return listings.get(runner);
+const listings = new Map<string, ReturnType<typeof codexListing> | { error: string }>();
+function listing(runner: Runner, env: Record<string, string> = {}) {
+	// A seat's own environment can select other credentials, which list other models.
+	const key = `${runner} ${JSON.stringify(env)}`;
+	if (runner === "claude" || runner === "command" || listings.has(key)) return listings.get(key);
 	try {
 		if (runner === "codex") {
 			const cache = join(homedir(), ".codex/models_cache.json");
 			if (!existsSync(cache)) throw new Error(`no ${cache}; run any codex command once to fetch the model list`);
-			listings.set(runner, codexListing(readFileSync(cache, "utf8")));
+			listings.set(key, codexListing(readFileSync(cache, "utf8")));
 		} else {
-			// The wrapper lists on the credentials a review uses (Vertex ADC), so a resolved name is one a review can run.
-			const r = spawnSync(AGY_REVIEW, ["--models"], { encoding: "utf8", timeout: 30_000 });
-			if (r.status !== 0) throw new Error(`agy-review --models failed: ${(r.stderr || r.error?.message || `exit ${r.status}`).trim()}`);
-			listings.set(runner, agyListing(r.stdout));
+			// The wrapper lists on the credentials a review uses (agy's own sign-in, or what the seat's env selects), so a
+			// resolved name is one a review can run.
+			const r = spawnSync(AGY_REVIEW, ["--models"], { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
+			const listed = r.status === 0 ? agyListing(r.stdout) : [];
+			// agy reports a missing sign-in on stdout, and may still exit 0.
+			if (!listed.length)
+				throw new Error(`agy listed no models (${(r.stderr || r.error?.message || r.stdout || `exit ${r.status}`).trim().split("\n").at(-1)}); sign in to agy, or give the seat the env its credentials need (settings: seats.<name>.env)`);
+			listings.set(key, listed);
 		}
 	} catch (error) {
-		listings.set(runner, { error: error instanceof Error ? error.message : String(error) });
+		listings.set(key, { error: error instanceof Error ? error.message : String(error) });
 	}
-	return listings.get(runner);
+	return listings.get(key);
 }
 
 type Call = {
@@ -326,23 +332,27 @@ type Call = {
 	effort: string;
 	minutes: number;
 	command?: string[];
+	env?: Record<string, string>;
 	fallback?: { id: string; effort: string; minutes: number };
+	// Why a configured fallback is not in use: it is optional, so a seat whose fallback the runner does not list runs without one.
+	noFallback?: string;
 	reask?: { why: string; review: string };
 };
 // A seat's resolved call, or why it cannot run (the same check for roster and for every round).
 function seatCall(stage: Stage, seat: string): Call | string {
 	const s = cfg[stage].seats[seat];
 	const pick = (model: string, effort: string) => {
-		const list = listing(s.runner);
+		const list = listing(s.runner, s.env);
 		return list && "error" in list ? list : resolve(s.runner, model, effort, list);
 	};
 	const primary = pick(s.model, s.effort);
 	if ("error" in primary) return `${stage}.${seat}: ${primary.error}`;
-	const call: Call = { seat, runner: s.runner, id: primary.id, effort: s.effort, minutes: s.minutes, command: s.command };
+	const call: Call = { seat, runner: s.runner, id: primary.id, effort: s.effort, minutes: s.minutes, command: s.command, env: s.env };
 	if (!s.fallback) return call;
 	const effort = s.fallback.effort ?? s.effort;
 	const fallback = pick(s.fallback.model, effort);
-	if ("error" in fallback) return `${stage}.${seat}.fallback: ${fallback.error}`;
+	// The model a seat reviews on must be listed. Its fallback only adds a retry, and accounts list different models.
+	if ("error" in fallback) return { ...call, noFallback: fallback.error };
 	return { ...call, fallback: { id: fallback.id, effort, minutes: s.fallback.minutes ?? s.minutes } };
 }
 // An agy try's effort: the fallback's when agy-review fell back to it, else the seat's.
@@ -365,20 +375,21 @@ function seatsFor(stage: Stage, author: string, args: string[]): string[] {
 // command seat's arguments take {model}, {effort}, {minutes}, {promptFile}, {prompt} and {cwd}; its stdout is the review.
 function invocation(c: Call, prompt: string, file: string, stage: string): { argv: string[]; env: Record<string, string>; ceiling: number } {
 	if (c.runner === "codex")
-		return { argv: ["codex", "exec", "--disable", "memories", "--sandbox", "read-only", "-m", c.id, "-c", `model_reasoning_effort=${c.effort}`, prompt], env: {}, ceiling: c.minutes * MIN };
+		return { argv: ["codex", "exec", "--disable", "memories", "--sandbox", "read-only", "-m", c.id, "-c", `model_reasoning_effort=${c.effort}`, prompt], env: { ...c.env }, ceiling: c.minutes * MIN };
 	if (c.runner === "claude")
 		return {
 			argv: ["claude", "-p", prompt, "--model", c.id, "--effort", c.effort, "--permission-mode", "plan", "--strict-mcp-config", "--output-format", "json"],
-			env: {},
+			env: { ...c.env },
 			ceiling: c.minutes * MIN,
 		};
 	if (c.runner === "command") {
 		const values: Record<string, string> = { stage, model: c.id, effort: c.effort, minutes: String(c.minutes), promptFile: file, prompt, cwd: process.cwd() };
-		return { argv: (c.command ?? []).map((a) => a.replace(/\{(model|effort|minutes|promptFile|prompt|cwd|stage)\}/g, (_, k) => values[k])), env: {}, ceiling: c.minutes * MIN };
+		return { argv: (c.command ?? []).map((a) => a.replace(/\{(model|effort|minutes|promptFile|prompt|cwd|stage)\}/g, (_, k) => values[k])), env: { ...c.env }, ceiling: c.minutes * MIN };
 	}
 	return {
 		argv: [AGY_REVIEW, process.cwd(), file],
 		env: {
+			...c.env,
 			AGY_REVIEW_MODEL: c.id,
 			AGY_REVIEW_EFFORT: c.effort,
 			AGY_REVIEW_TIMEOUT: `${c.minutes}m`,
@@ -530,7 +541,7 @@ function rosterCommand(args: string[]) {
 				typeof c === "string"
 					? `${stage.padEnd(5)} ${seat.padEnd(7)} REFUSED ${c}`
 					: `${stage.padEnd(5)} ${seat.padEnd(7)} ${c.runner.padEnd(7)} ${c.id} ${c.effort}, ${c.minutes}m` +
-							(c.fallback ? `; fallback ${c.fallback.id} ${c.fallback.effort}, ${c.fallback.minutes}m` : ""),
+							(c.fallback ? `; fallback ${c.fallback.id} ${c.fallback.effort}, ${c.fallback.minutes}m` : c.noFallback ? `; no fallback (${c.noFallback})` : ""),
 			);
 		}
 	const d = cfg.decision;
@@ -1014,6 +1025,7 @@ async function round(stage: string, file: string, args: string[]) {
 	const refusals = resolved.filter((c): c is string => typeof c === "string");
 	if (refusals.length) refuse(refusals.join("; "));
 	const calls = resolved as Call[];
+	for (const c of calls) if (c.noFallback) console.error(`gate: note: ${stage}.${c.seat} runs without its fallback: ${c.noFallback}`);
 	// Only an incomplete round with no real FAIL may lend a pass. A new manifest, policy, model,
 	// author, plan decision or candidate buys a new review even when the changed files look alike.
 	const signature = createHash("sha256").update(JSON.stringify([stage, tree, base, author, decided, POLICY.hash, skill.ran, calls, prompt]));

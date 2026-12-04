@@ -240,7 +240,8 @@ it("uses the team's package manager and refuses to infer checks from an empty te
 
 it.each([true, false])("carries a reviewed change to its required CI or local proof (CI only: %s)", (ciOnly) => {
 	const p = project();
-	const seat = { family: "team", runner: "command", model: "checker", effort: "high", minutes: 1, command: ["check-review", "{stage}"] };
+	// The seat's own environment reaches its program.
+	const seat = { family: "team", runner: "command", model: "checker", effort: "high", minutes: 1, command: ["check-review", "{stage}"], env: { REVIEW_MODE: "strict" } };
 	const stage = { count: 1, seats: { gemini: null, codex: null, claude: null, team: seat } };
 	const steady = { ...seat, family: "second", model: "steady", command: ["steady-review"] };
 	writeFileSync(join(p.root, "review-rules.md"), "Verify the greeting.");
@@ -258,7 +259,7 @@ pr:checks) test "$GH_REPO" = example/demo || exit 2; while read -r line; do echo
 pr:view) test "$GH_REPO" = example/demo || exit 2; if [ "$5" = headRefOid ]; then git rev-parse HEAD; else printf '{"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"%s","labels":[]}' "$(git rev-parse HEAD)"; fi ;;
 *) exit 1 ;;
 esac`);
-	const passingReview = 'echo "Reviewed input: $1"\n' + "printf '%s\\n' 'Could not verify: none' 'SCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 10, Proof of outcome 9' 'BLOCKING: 0' 'VERDICT: PASS'";
+	const passingReview = '[ "$REVIEW_MODE" = strict ] || exit 9\necho "Reviewed input: $1"\n' + "printf '%s\\n' 'Could not verify: none' 'SCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 10, Proof of outcome 9' 'BLOCKING: 0' 'VERDICT: PASS'";
 	p.executable("steady-review", 'echo ran >> .git/steady-calls\n' + passingReview.replace("$1", "diff"));
 	p.executable("check-review", passingReview);
 	expect(p.cli("doctor", "--author", "codex").code).toBe(0);
@@ -339,6 +340,38 @@ it("handles help without running checks and remembers the desktop author", () =>
 	expect(fresh.cli("gate", "roster").out).toContain("reviewing codex's work");
 	expect(fresh.cli("init", "--author", "claude", ...options).code).toBe(2);
 	expect(fresh.cli("gate", "roster").code).toBe(0);
+});
+
+it("seats agy on its own sign-in, on the models that sign-in lists, and on other credentials when the seat names them", () => {
+	const p = project();
+	symlinkSync(Bun.which("bash")!, join(p.env.PATH, "bash"));
+	// One sign-in lists Carbon and a Claude model, the Vertex credentials list Argon, and a signed-out agy lists nothing.
+	p.executable("agy", `case "$*" in *models) ;; *) exit 9 ;; esac
+echo "Fetching available models..."
+if [ -n "\${SIGNED_OUT:-}" ]; then echo "Error: Please sign in to view available models."
+elif [ "\${AGY_ADC_AUTH:-}" = 1 ]; then [ "$1 $2" = '--settings {"modelProvider":""}' ] || exit 8; printf 'gemini-9-neon-high\\tN\\ngemini-9-argon-medium\\tA\\n'
+else [ "$1" = models ] || exit 7; printf 'gemini-9-neon-high\\tN\\ngemini-9-carbon-medium\\tC\\nclaude-opus-9-high\\tO\\n'; fi`);
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ tracker: { kind: "github" }, decision: { by: "owner" }, simplify: null }));
+	p.commit();
+	mkdirSync(p.home, { recursive: true });
+	const roster = (gemini: object, author = "codex") => {
+		writeFileSync(join(p.home, "config.json"), JSON.stringify({ plan: { seats: { gemini } }, diff: { seats: { gemini } } }));
+		return p.cli("gate", "roster", "--author", author);
+	};
+	// The shipped fallback is not on this sign-in's list: the seat still runs, without it, and says so.
+	const own = roster({});
+	expect(own.out).toMatch(/plan +gemini +agy +gemini-9-neon-high high, 15m; no fallback \(agy lists neither gemini-\*-argon-medium nor gemini-\*-argon\)/);
+	expect(own.code).toBe(0);
+	expect(roster({ fallback: { model: "gemini-*-carbon" } }).out).toMatch(/gemini-9-neon-high high, 15m; fallback gemini-9-carbon-medium medium/);
+	// The seat's env selects other credentials, for the list as for the review.
+	const vertex = roster({ env: { AGY_ADC_AUTH: "1", AGY_REVIEW_SETTINGS: '{"modelProvider":""}' } });
+	expect(vertex.out).toMatch(/gemini-9-neon-high high, 15m; fallback gemini-9-argon-medium medium/);
+	// Any model agy lists can sit, in its own family.
+	expect(roster({ model: "claude-opus-*", fallback: null }).out).toMatch(/plan +gemini +agy +claude-opus-9-high high/);
+	expect(roster({ model: "claude-opus-*", fallback: null }, "claude").out).toContain("needs 2 reviewers outside the anthropic family");
+	const signedOut = roster({ env: { SIGNED_OUT: "1" } });
+	expect(signedOut.out).toContain("REFUSED plan.gemini: agy listed no models (Error: Please sign in to view available models.); sign in to agy");
+	expect(signedOut.code).toBe(2);
 });
 
 it("resolves an SSH host alias to the real GitHub host", () => {

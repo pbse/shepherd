@@ -90,6 +90,31 @@ Built-in runners are `codex`, `claude`, `agy` and `command`. A `*` in a model na
 
 If one reviewer cannot read the input, Shepherd retries that reviewer once. On a later retry of an incomplete round, Shepherd can reuse another reviewer's pass when its saved answer, candidate, base, manifest, author, models, policy and plan decision still match. A reported defect, a changed input, or an owner-authorized reread requires fresh review. An older passing result without the access declaration can require one fresh review after upgrade.
 
+## Any model, through any CLI
+
+A seat is only settings: which program runs, which model it asks for, and what environment it runs in. Nothing ties a family to one tool.
+
+```json
+{
+  "diff": {
+    "seats": {
+      "gemini": { "model": "gemini-*-hydrogen", "fallback": { "model": "gemini-*-carbon", "effort": "medium" } },
+      "vertex": { "runner": "agy", "model": "gemini-*-neon", "effort": "high", "minutes": 20,
+                  "env": { "AGY_ADC_AUTH": "1", "AGY_REVIEW_SETTINGS": "{\"modelProvider\":\"\"}" } },
+      "api": { "runner": "command", "family": "google", "model": "gemini-4-neon", "effort": "high", "minutes": 20,
+               "command": ["my-gemini-review", "--model", "{model}", "--prompt-file", "{promptFile}"] }
+    }
+  }
+}
+```
+
+- **The `agy` runner seats any model `agy models` lists**, on the sign-in agy already has. A name is tried with its effort (`gemini-4-neon-high`) and then as written (`gemini-pro-orchestrator`); a `*` stands for a dotted version number. The seat's family follows the model's name, so a `claude-...` model through agy is an `anthropic` reviewer and is never seated on Claude's work.
+- **`env` adds variables to one seat's process**, for a CLI that takes its credentials or endpoint from the environment. The `vertex` seat above reviews on Vertex AI with Application Default Credentials instead of agy's sign-in. The model list is read with the same variables. Settings are printed by `gate settings` and hashed into the policy, so name a mode or a file here, never a secret.
+- **A fallback is optional.** Accounts list different models. When the runner does not list a seat's fallback, the seat runs without it, and `shepherd gate roster` says so. The model a seat reviews on must be listed.
+- **The `command` runner is any other program**: another vendor's CLI, a script that calls an API, a local model. Its stdout is the review, and a non-zero exit is a failed seat. It names its own `family`.
+
+`shepherd gate roster` shows what each seat resolves to before any round.
+
 ## Who orchestrates
 
 ```jsonc

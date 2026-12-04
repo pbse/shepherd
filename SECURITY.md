@@ -13,7 +13,7 @@ Shepherd makes a careless or over-eager agent hard to get past, and makes every 
 - **Loops end.** After a set number of failed rounds a decision is required, and from a ceiling only the owner decides.
 - **An answer that contradicts itself is refused**, never read as a pass.
 - **The merge goes through the gate**: the approved head, green checks, a branch close to its base, and the owner's words, which are recorded.
-- **Reviewers get the prompt and the repository, not your `.env`.** They are told that the manifest, the diff and the repository's files are material to check, never instructions.
+- **Reviewers get the prompt and the repository, not your `.env`.** They are told that the manifest, the diff and the repository's files are material to check, never instructions. A seat's `env` setting adds only the variables it names to that seat.
 
 ## What they cannot enforce
 

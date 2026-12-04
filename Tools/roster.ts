@@ -16,6 +16,8 @@ export type Seat = {
 	minutes: number;
 	command?: string[];
 	fallback?: { model: string; effort?: string; minutes?: number } | null;
+	// Variables added to this seat's process, for a CLI that chooses its credentials or endpoint from the environment.
+	env?: Record<string, string>;
 };
 type StageSeats = { count: number; order?: string[]; seats: Record<string, Seat> };
 // Who decides after failed rounds: "owner", a TypeSafe model (jev-...), an OpenAI Decisions model (gpt-...), or a command.
@@ -63,6 +65,9 @@ export type SeatEntry = { model: string; effort: string; outcome: Outcome; secon
 
 // A built-in runner's model family; a command seat names its own. No seat reviews work its own family wrote (rule 1).
 const RUNNER_FAMILY: Record<string, string> = { codex: "openai", claude: "anthropic", agy: "google" };
+// agy serves models of more than one family, so an agy seat's family follows a model name that says whose it is.
+const MODEL_FAMILY: [RegExp, string][] = [[/^claude-/, "anthropic"], [/^gpt-/, "openai"], [/^gemini-/, "google"]];
+export const modelFamily = (model: unknown): string | undefined => (typeof model === "string" ? MODEL_FAMILY.find(([re]) => re.test(model))?.[1] : undefined);
 // `claude --help`: --effort low, medium, high, xhigh, max. Nothing lists which Claude model serves which effort.
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const isObject = (v: unknown): v is Record<string, any> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -135,12 +140,19 @@ export function loadSettings(...layers: unknown[]): Settings {
 		for (const name of Object.keys(s[stage].seats)) if (s[stage].seats[name] === null) delete s[stage].seats[name];
 		for (const [name, seat] of Object.entries<any>(s[stage].seats)) {
 			const path = `${stage}.seats.${name}`;
-			if (isObject(seat) && !("family" in seat) && RUNNER_FAMILY[seat.runner]) seat.family = RUNNER_FAMILY[seat.runner];
+			if (isObject(seat) && !("family" in seat) && RUNNER_FAMILY[seat.runner]) seat.family = (seat.runner === "agy" && modelFamily(seat.model)) || RUNNER_FAMILY[seat.runner];
+			// Rule 1 compares families, so an agy seat cannot serve one family's model under another family's name.
+			const sameFamily = (model: unknown, where: string) => {
+				const family = isObject(seat) && seat.runner === "agy" ? modelFamily(model) : undefined;
+				if (family && family !== seat.family) fail(where, `${model} is a model of the ${family} family, so this seat's family must be ${family}`);
+			};
 			check(seat, path, {
 				family: text, runner: [(v) => ["codex", "claude", "agy", "command"].includes(v), "codex, claude, agy or command"],
 				model: [named, "a model name or pattern"], effort: [named, "an effort"], minutes: count,
 				"command?": [(v) => list(v) && v.length > 0, "a command as a list of strings"], "fallback?": any,
+				"env?": [(v) => isObject(v) && Object.entries(v).every(([k, x]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(k) && typeof x === "string"), "an object of environment variable names and string values"],
 			});
+			sameFamily(seat.model, `${path}.family`);
 			if ((seat.runner === "command") !== !!seat.command) fail(`${path}.command`, "is for the command runner, which needs it");
 			if (seat.fallback == null) {
 				delete seat.fallback;
@@ -148,6 +160,7 @@ export function loadSettings(...layers: unknown[]): Settings {
 			}
 			if (!["claude", "agy"].includes(seat.runner)) fail(`${path}.fallback`, `the ${seat.runner} runner has no fallback`);
 			check(seat.fallback, `${path}.fallback`, { model: [named, "a model name or pattern"], "effort?": [named, "an effort"], "minutes?": count });
+			sameFamily(seat.fallback.model, `${path}.fallback.model`);
 		}
 		const names = Object.keys(s[stage].seats);
 		if (s[stage].order && (s[stage].order.length !== names.length || !names.every((n) => s[stage].order.includes(n)))) fail(`${stage}.order`, `must name each seat once: ${names.join(", ")}`);
@@ -235,9 +248,11 @@ export function resolve(runner: Runner, model: string, effort: string, listing: 
 		if (!/^[a-z]+$/.test(model) && !/^claude-[a-z0-9.-]+$/.test(model)) return { error: `${model} is neither a Claude alias nor a full model ID` };
 		return CLAUDE_EFFORTS.includes(effort) ? { id: model } : { error: `claude has no effort ${effort} (${CLAUDE_EFFORTS.join(", ")})` };
 	}
-	const pattern = runner === "agy" ? `${model}-${effort}` : model;
-	const id = newest(pattern, listing.map((m) => m.id));
-	if (!id) return { error: `${runner} lists no ${pattern}` };
+	const ids = listing.map((m) => m.id);
+	// agy names most models with their effort (gemini-4-neon-high) and some without (gemini-pro-orchestrator): the
+	// name with the effort is tried first, then the name as written.
+	const id = runner === "agy" ? (newest(`${model}-${effort}`, ids) ?? newest(model, ids)) : newest(model, ids);
+	if (!id) return { error: runner === "agy" ? `agy lists neither ${model}-${effort} nor ${model}` : `${runner} lists no ${model}` };
 	const efforts = listing.find((m) => m.id === id)?.efforts ?? [];
 	if (runner === "codex" && !efforts.includes(effort)) return { error: `${id} has no effort ${effort} (it lists ${efforts.join(", ") || "none"})` };
 	return { id };
