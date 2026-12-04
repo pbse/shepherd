@@ -1,6 +1,7 @@
 {
 	"base": "main",
 	"remote": "origin",
+	"github": {},
 	"plansDir": "docs/plans",
 	"tmpDir": ".shepherd/tmp",
 	"rules": [],

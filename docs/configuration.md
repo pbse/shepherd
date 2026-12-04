@@ -8,7 +8,7 @@ Settings merge in this order, each a subset of the same JSON shape:
 
 If the repository has no team file, step 2 uses the machine suggestions in `~/.shepherd/machine.json`. Even an empty team file selects the shipped team defaults. `shepherd init --force` refreshes only the machine file. Older versions wrote suggestions into the personal file. Review that file once after upgrading and remove any overrides you no longer want.
 
-An unknown key or an invalid value is refused with its path. `shepherd gate settings` shows the files in use. Run `shepherd doctor` in the target checkout to check hosting, reviewer tools, the decision command or credential, local checks and team skill files. The first real review verifies model access.
+An explicit `init --author` is remembered on this machine. `doctor` and `gate roster` use that author unless you pass another. An unknown key or an invalid value is refused with its path. `shepherd gate settings` shows the files in use. Run `shepherd doctor` in the target checkout to check hosting, reviewer tools, the decision command or credential, local checks and team skill files. The first real review verifies model access.
 
 The settings that shape a review (reviewers, the bar, the decider, the checks, what may change after review) are hashed into one **policy**. Every round records it. If the policy in force changes during a run, the next step refuses until the round is run again, and each pull request lists what differs from the defaults.
 
@@ -41,6 +41,7 @@ The installer, doctor and runtime read the named credential from the process env
 | `decision` | Jev, after 2, ceiling 5 | Who decides after failed rounds, and when. |
 | `simplify` | Ponytail | The simplicity pass each round requires; `null` turns it off. |
 | `tracker` | Linear | `kind`: `linear` or `github`; `states`: your names for started, review and done. |
+| `github` | Base Git remote | `repository` identifies the GitHub PR repository when the remote cannot identify it. `issueRepository` defaults to it. Use `owner/repo` or `host/owner/repo`. `pushRemote` defaults to `remote.pushDefault` or the base remote. `shepherd gate hosting` prints the resolved targets. |
 | `workspace` | `git worktree` | `create` and `remove` commands, with `{name}`, `{branch}`, `{path}`, `{baseRef}`, `{main}`. Add your install step here, for example `... && cd {path} && npm ci`. |
 | `precheck` | package test script when available | Local checks beside diff review. Configure `steps` or `tests` for any stack. Set `ciOnly: true` to require a passing hosted check at merge. |
 | `testFiles`, `generated` | TypeScript test files, none | What may change after review without a new round. `"testFiles": []` sends every later change back to review. |
@@ -69,17 +70,14 @@ Use pickup or implementation skills for preparation. Use plan and diff skills to
 
 Each stage seats the first `count` seats, in order, whose family is not the author's.
 
-```jsonc
+```json
 {
-  // One reviewer on the plan, three on the diff.
   "plan": { "count": 1 },
   "diff": {
-    "count": 3,
+    "count": 2,
     "seats": {
-      // Any program can be a reviewer: its stdout is the review.
       "local": { "runner": "command", "family": "local", "model": "qwen-coder", "effort": "high", "minutes": 15,
                  "command": ["my-reviewer", "--model", "{model}", "--prompt-file", "{promptFile}"] },
-      // Change a default seat's model, or drop a seat.
       "codex": { "model": "gpt-*-sol", "effort": "xhigh" },
       "gemini": null
     }
@@ -87,7 +85,9 @@ Each stage seats the first `count` seats, in order, whose family is not the auth
 }
 ```
 
-Built-in runners are `codex`, `claude`, `agy` and `command`. A `*` in a model name resolves to the newest version that runner lists. A review must end with `BLOCKING: <n>` and one `VERDICT: PASS` or `VERDICT: FAIL` line; the gate sends that contract with every prompt.
+Built-in runners are `codex`, `claude`, `agy` and `command`. A `*` in a model name resolves to the newest version that runner lists. A command can use `{stage}` for `plan` or `diff`. For either verdict, report `Reviewed input: plan` or `Reviewed input: diff` after inspecting the required material. Use `Reviewed input: unavailable` if it cannot be read. Report `Could not verify: none` or `Could not verify: optional: <detail>` for an optional check. A review must end with `BLOCKING: <n>` and one `VERDICT: PASS` or `VERDICT: FAIL` line; the gate sends that contract with every prompt.
+
+If one reviewer cannot read the input, Shepherd retries that reviewer once. On a later retry of an incomplete round, Shepherd can reuse another reviewer's pass when its saved answer, candidate, base, manifest, author, models, policy and plan decision still match. A reported defect, a changed input, or an owner-authorized reread requires fresh review. An older passing result without the access declaration can require one fresh review after upgrade.
 
 ## Who orchestrates
 
@@ -169,6 +169,7 @@ Everything runs through `shepherd`, on Bun or Node (set `SHEPHERD_RUNTIME=node` 
 
 | Command | Purpose |
 |---|---|
+| `shepherd precheck --full` | Run all configured steps and the whole unit suite without the incremental selector, within the normal time budget. |
 | `shepherd doctor`, `shepherd init` | Check this machine and repository; write first settings. |
 | `shepherd gate roster`, `settings`, `workspace <name>` | Who reviews and decides; the settings in force; a worktree's commands. |
 | `shepherd gate hook <stage> [--pr <number>]` | The next team skill or a completion marker. Supply the PR for CI and merge. |

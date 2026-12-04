@@ -14,6 +14,7 @@ import { loadSettings, type Settings } from "./roster.ts";
 // The owner's settings (config.json) and the records that outlive a worktree (history.jsonl, reviews/).
 export const HOME = process.env.SHEPHERD_HOME ?? join(homedir(), ".shepherd");
 export const SKILL_DIR = join(import.meta.dirname, "..");
+export const preferredAuthor = () => existsSync(join(HOME, "author")) ? readFileSync(join(HOME, "author"), "utf8").trim() || undefined : undefined;
 const REPO_FILE = "shepherd.config.json";
 
 const git = (...args: string[]) => {
@@ -34,6 +35,7 @@ const parse = (file: string, text: string) => {
 export function policyOf(config: Settings, defaults: Settings, skillVersions: Record<string, string> = {}): { hash: string; changed: string[] } {
 	const view = (s: Settings) => ({
 		authors: s.authors,
+		...(s.rules.length ? { rules: s.rules } : {}),
 		plan: { ...s.plan, order: s.plan.order ?? Object.keys(s.plan.seats) },
 		diff: { ...s.diff, order: s.diff.order ?? Object.keys(s.diff.seats) },
 		decision: s.decision,
@@ -96,7 +98,7 @@ export function loadConfig({ skipMachine = false } = {}) {
 	if (!choseChecks) {
 		const manifest = git("show", `${found.fork}:package.json`);
 		const pkg = manifest ? parse("base package.json", manifest) : undefined;
-		if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim()) {
+		if (typeof pkg?.scripts?.test === "string" && pkg.scripts.test.trim() && pkg.scripts.test.trim() !== 'echo "Error: no test specified" && exit 1') {
 			const files = git("ls-tree", "--name-only", found.fork, "--", "bun.lock", "bun.lockb", "pnpm-lock.yaml", "yarn.lock", "package-lock.json", "npm-shrinkwrap.json").split("\n").filter(Boolean);
 			const managers = new Set<string>(files.map(f => f.startsWith("bun.") ? "bun" : f.startsWith("pnpm") ? "pnpm" : f === "yarn.lock" ? "yarn" : "npm"));
 			const declared = typeof pkg.packageManager === "string" && /^(bun|npm|pnpm|yarn)@[^\s]+$/.exec(pkg.packageManager)?.[1];
@@ -110,13 +112,24 @@ export function loadConfig({ skipMachine = false } = {}) {
 	const hookFiles: Record<string, { source: string; instructions?: string }> = Object.create(null);
 	const versions: Record<string, string> = Object.create(null);
 	const paths = [...new Set(Object.values(config.hooks).flat())];
-	const repoPaths = paths.filter(path => !path.startsWith("~/"));
+	const repoPaths = [...new Set([...paths.filter(path => !path.startsWith("~/")), ...config.rules])];
+	for (const path of config.rules) {
+		if (path.startsWith("/") || path.split("/").some(part => !part || part === "." || part === ".."))
+			throw new Error("Reviewer rules must name files relative to the repository root.");
+	}
 	// One lightweight lookup of blob IDs for all repository skills. Read the body only when the agent needs it.
-	const entries = repoPaths.length ? git("ls-tree", "-lz", found.fork, "--", ...repoPaths).split("\0") : [];
+	const entries = repoPaths.length ? git("--literal-pathspecs", "ls-tree", "-lz", found.fork, "--", ...repoPaths).split("\0") : [];
 	const blobs = new Map(entries.map(entry => {
-		const [meta, path] = entry.split("\t");
+		const tab = entry.indexOf("\t");
+		const meta = entry.slice(0, tab), path = entry.slice(tab + 1);
 		return [path, meta.trim().split(/\s+/)];
 	}));
+	for (const path of config.rules) {
+		const [mode, type, oid, size] = blobs.get(path) ?? [];
+		if (!["100644", "100755"].includes(mode) || type !== "blob" || !(Number(size) > 0))
+			throw new Error(`Reviewer rule ${path} needs a nonempty regular file on the base branch.`);
+		versions[path] = oid;
+	}
 	for (const path of paths) {
 		if (path.startsWith("~/")) {
 			const source = realpathSync(join(homedir(), path.slice(2)));
@@ -133,7 +146,7 @@ export function loadConfig({ skipMachine = false } = {}) {
 			versions[path] = oid;
 		}
 	}
-	return { files: [defaultsFile, ...(useMachine ? [machineFile] : []), found.label, ...(existsSync(userFile) ? [userFile] : [])], teamFile: found.present, config, baseRef, hookFiles, testManager,
+	return { files: [defaultsFile, ...(useMachine ? [machineFile] : []), found.label, ...(existsSync(userFile) ? [userFile] : [])], teamFile: found.present, config, baseRef, ruleBlobs: Object.fromEntries(config.rules.map(path => [path, versions[path]])), hookFiles, testManager,
 		policy: policyOf(config, loadSettings(defaults), versions) };
 }
 

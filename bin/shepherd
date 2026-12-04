@@ -16,6 +16,21 @@ while [ -L "$self" ]; do
 done
 root=$(CDPATH= cd -- "$(dirname -- "$self")/.." && pwd)
 
+usage() {
+	printf '%s\n' 'Usage: shepherd init | doctor [--author NAME] | gate COMMAND | precheck [--full | --replay FILE...] | tracker COMMAND | metrics'
+}
+case ${1:-} in -h|--help|help) usage; exit 0 ;; esac
+if [ "$#" -eq 2 ]; then
+	case $2 in -h|--help)
+		case $1 in
+			precheck) printf '%s\n' 'Usage: shepherd precheck [--full | --replay FILE...]' ;;
+			init) printf '%s\n' 'Usage: shepherd init [--force] [--author NAME] [--decider MODEL | --decider-command PROGRAM] [--key-file PATH] [--tracker github|linear] [--accept-reviewers]' ;;
+			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | handoff | clock | cap-report' ;;
+			*) usage ;;
+		esac
+		exit 0 ;;
+	esac
+fi
 tool=${1:-}
 [ $# -gt 0 ] && shift
 case $tool in

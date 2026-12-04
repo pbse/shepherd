@@ -2,6 +2,10 @@
 # Links this Shepherd checkout where your agents look for skills, and puts the `shepherd` command on your PATH.
 # Safe to run again. Remove with: sh install.sh --uninstall
 set -eu
+case ${1:-} in -h|--help)
+	printf '%s\n' 'Usage: sh install.sh [--links-only | --uninstall | init options]. Run shepherd init --help for setup options.'
+	exit 0 ;;
+esac
 root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 bin=${SHEPHERD_BIN_DIR:-$HOME/.local/bin}
 

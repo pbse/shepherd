@@ -26,7 +26,7 @@ flowchart TD
 
 Steps 2 and 4 are the two gates: the same reviewers, first on the plan, then on the code.
 
-If a review fails twice in a row, Shepherd stops looping. A **decider** (a decision model, a program of yours, or you) picks the next step: one more review of a checked fix, a smaller fix, or a question for you. From the fifth review on, only you decide.
+If a review fails twice in a row, Shepherd stops looping. A **decider** (a decision model, a program of yours, or you) picks the next step: one more review of a checked fix, a smaller fix, or a question for you. The decider may authorize reviews three through five. After five completed reviews, you decide.
 
 ## The parts
 
@@ -86,29 +86,31 @@ shepherd doctor
 
 ## Use
 
-In your repository, tell your agent:
+In Claude Code, use `/Shepherd 42`. In Codex, use `$shepherd 42`. Replace `42` with your GitHub issue number or Linear ticket ID. Examples for Claude Code follow.
 
 ```
 /Shepherd ABC-123        a Linear ticket
 /Shepherd 42             a GitHub issue
 ```
 
-To see who would review and who decides:
+To see who would review and who decides, run the command below. If you use multiple authors, add `--author codex` or `--author claude`.
 
 ```bash
 shepherd gate roster
 ```
 
+For a fork, run `shepherd gate hosting` to see where the issue, push and PR go. The PR targets the configured Git base remote. Set `github.pushRemote` to your fork's remote. Use `github.issueRepository` when the ticket belongs to a separate project.
+
 ## Make it yours
 
 Everything a team might choose differently is a setting. Change only what you need, in `shepherd.config.json` on your main branch (for the team) or in `~/.shepherd/config.json` (for you).
 
-```jsonc
+```json
 {
-  "plan": { "count": 1 },                      // one reviewer on the plan
-  "diff": { "count": 3 },                      // three on the code
-  "decision": { "by": "owner", "after": 3 },   // you decide, after three failed rounds
-  "tracker": { "kind": "github" },             // tickets are GitHub issues
+  "plan": { "count": 1 },
+  "diff": { "count": 2 },
+  "decision": { "by": "owner", "after": 3 },
+  "tracker": { "kind": "github" },
   "precheck": { "steps": [{ "name": "lint", "run": "npm run lint" }] }
 }
 ```
@@ -128,7 +130,7 @@ In repositories without team settings, `shepherd init` adapts these defaults to 
 | Reviewers | Two per stage: Gemini, plus Codex or Claude, whichever did not write the work |
 | Plan bar | 38 of 40 from each reviewer |
 | After 2 failed rounds | A decision model (Jev) picks the next step |
-| From the 5th review | Only you decide |
+| After 5 completed reviews | Only you decide |
 | Simplicity check | The Ponytail plugin, before each review (`"simplify": null` turns it off) |
 | Tickets | Linear |
 | Merge | Squash, only the approved commit, no more than 10 commits behind main |

@@ -44,6 +44,7 @@ import {
 	summarize,
 	unexplained,
 	unverifiedOf,
+	reviewAccess,
 	verdictOf,
 } from "./roster";
 
@@ -777,4 +778,13 @@ describe("observed delivery time", () => {
 
 it("refers an invalid probability distribution to the owner", () => {
 	expect(readChoiceOrder({ type: "choice", choice: "implement", probabilities: { implement: .95, owner: .65 } }, ["implement", "owner"]).ok).toBe(false);
+});
+
+it("requires access to the material for either verdict and separates optional checks", () => {
+	for (const verdict of ["PASS", "FAIL"]) {
+		expect(reviewAccess("Reviewed input: unavailable", "diff", verdict)).toBeDefined();
+		expect(reviewAccess("Reviewed input: plan", "diff", verdict)).toBeDefined();
+	}
+	expect(reviewAccess("Reviewed input: diff\nCould not verify: the diff", "diff")).toBeDefined();
+	expect(reviewAccess("Reviewed input: diff\nCould not verify: optional: post-release metric", "diff")).toBeUndefined();
 });
