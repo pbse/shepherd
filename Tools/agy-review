@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agy-review — run a Gemini review through `agy` so that a skipped review FAILS LOUDLY.
+# agy-review — run a review through `agy`, on any model agy lists, so that a skipped review FAILS LOUDLY.
 #
 # Why this exists: a plain `agy --print` that exceeds its print timeout exits 0 and prints
 #   {"status":"SUCCESS","response":""}
@@ -22,7 +22,13 @@
 # On any failure: a diagnosis goes to stderr, exit non-zero. Callers must not proceed.
 # Worst case is both attempts in full (25 minutes at the defaults), so run it in the background.
 #
+# Credentials: agy runs on its own sign-in and settings, as it does when you run it yourself. To review on
+# other credentials, set what agy reads in the seat's "env" setting: for Vertex AI on Application Default
+# Credentials, AGY_ADC_AUTH=1 and AGY_REVIEW_SETTINGS='{"modelProvider":""}' (the empty provider overrides
+# a settings.json pinned to an API key). The model list is read the same way, so a name it resolves can run.
+#
 # Env:
+#   AGY_REVIEW_SETTINGS          a JSON object of settings.json keys for this run only (agy --settings); unset: none
 #   AGY_REVIEW_TIMEOUT           primary attempt's print timeout (default 10m)
 #   AGY_REVIEW_FALLBACK_TIMEOUT  fallback attempt's print timeout (default 15m)
 #   AGY_REVIEW_MODEL             primary model (default gemini-4-argon-medium)
@@ -41,8 +47,12 @@ FALLBACK_EFFORT="${AGY_REVIEW_FALLBACK_EFFORT:-$EFFORT}"
 
 die() { printf 'agy-review: %s\n' "$1" >&2; exit "${2:-1}"; }
 
+# Settings for this run only, when the caller gives any. The expansion below is empty-safe under `set -u` on bash 3.
+SETTINGS=()
+[ -z "${AGY_REVIEW_SETTINGS:-}" ] || SETTINGS=(--settings "$AGY_REVIEW_SETTINGS")
+
 # Listed the way a review runs agy, so a model name resolved against this list is one a review can use.
-if [ $# -eq 1 ] && [ "$1" = "--models" ]; then AGY_ADC_AUTH=1 exec agy --settings '{"modelProvider":""}' models; fi
+if [ $# -eq 1 ] && [ "$1" = "--models" ]; then exec agy ${SETTINGS[@]+"${SETTINGS[@]}"} models; fi
 
 [ $# -eq 2 ] || die "usage: agy-review <repo-or-worktree-path> <prompt-file|->, or agy-review --models"
 
@@ -88,9 +98,8 @@ attempt() {
   : >"$OUT"; : >"$ERR"; : >"$LOG"
   # `cd` is load-bearing: agy reads the working directory, and a caller that relies on an
   # inherited cwd can review a different tree while reporting success.
-  # Vertex AI on Application Default Credentials; the empty modelProvider overrides a settings.json pinned to the Gemini API key.
-  ( cd "$REPO" && AGY_ADC_AUTH=1 exec agy \
-      --settings '{"modelProvider":""}' \
+  ( cd "$REPO" && exec agy \
+      ${SETTINGS[@]+"${SETTINGS[@]}"} \
       --model "$model" \
       --effort "$effort" \
       --mode plan \

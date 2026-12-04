@@ -41,7 +41,7 @@ The installer, doctor and runtime read the named credential from the process env
 | `decision` | Jev, after 2, ceiling 5 | Who decides after failed rounds, and when. |
 | `simplify` | Ponytail | The simplicity pass each round requires; `null` turns it off. |
 | `tracker` | Linear | `kind`: `linear` or `github`; `states`: your names for started, review and done. |
-| `github` | Base Git remote | `repository` identifies the GitHub PR repository when the remote cannot identify it. `issueRepository` defaults to it. Use `owner/repo` or `host/owner/repo`. `pushRemote` defaults to `remote.pushDefault` or the base remote. `shepherd gate hosting` prints the resolved targets. |
+| `github` | Base Git remote | `repository` identifies the GitHub PR repository when the remote cannot identify it. `issueRepository` defaults to it. Use `owner/repo` or `host/owner/repo`. `pushRemote` defaults to `remote.pushDefault` or the base remote. An SSH remote that names a host alias from your SSH configuration (`git@github-work:owner/repo`) is resolved to the alias's real host. `shepherd gate hosting` prints the resolved targets. |
 | `skill` | unset | `ref`: the Shepherd revision every run must be, a tag or a full commit of Shepherd's own repository. Unset, a run must match the default branch of Shepherd's upstream. See [Pin a Shepherd version](#pin-a-shepherd-version). |
 | `workspace` | `git worktree` | `create` and `remove` commands, with `{name}`, `{branch}`, `{path}`, `{baseRef}`, `{main}`. Add your install step here, for example `... && cd {path} && npm ci`. The default creates the branch with `--no-track`, so it never takes the base branch as its upstream and a bare `git push` cannot target the base. Keep that flag in your own command. |
 | `precheck` | package test script when available | Local checks beside diff review. Configure `steps` or `tests` for any stack. Set `ciOnly: true` to require a passing hosted check at merge. |
@@ -89,6 +89,39 @@ Each stage seats the first `count` seats, in order, whose family is not the auth
 Built-in runners are `codex`, `claude`, `agy` and `command`. A `*` in a model name resolves to the newest version that runner lists. A command can use `{stage}` for `plan` or `diff`. For either verdict, report `Reviewed input: plan` or `Reviewed input: diff` after inspecting the required material. Use `Reviewed input: unavailable` if it cannot be read. Report `Could not verify: none` or `Could not verify: optional: <detail>` for an optional check. A review must end with `BLOCKING: <n>` and one `VERDICT: PASS` or `VERDICT: FAIL` line; the gate sends that contract with every prompt.
 
 If one reviewer cannot read the input, Shepherd retries that reviewer once. On a later retry of an incomplete round, Shepherd can reuse another reviewer's pass when its saved answer, candidate, base, manifest, author, models, policy and plan decision still match. A reported defect, a changed input, or an owner-authorized reread requires fresh review. An older passing result without the access declaration can require one fresh review after upgrade.
+
+## Any model, through any CLI
+
+How a model is reached is your choice. A seat is only settings: the program to run, the model to ask it for, and the environment it runs in. Shepherd needs nothing from that program except a review on its stdout, so Gemini through agy, Gemini through another CLI, a model behind your company's gateway and a local model are all the same kind of seat.
+
+To define a seat your own way, use the `command` runner. This replaces the shipped `gemini` seat with a program of yours:
+
+```json
+{
+  "plan": { "seats": { "gemini": { "runner": "command", "family": "google", "model": "gemini-*-pro",
+    "command": ["your-gemini-cli", "--model", "{model}", "--effort", "{effort}", "--prompt-file", "{promptFile}"],
+    "models": ["your-gemini-cli", "models"],
+    "fallback": { "model": "gemini-*-flash" },
+    "env": { "YOUR_CLI_PROFILE": "review" } } } }
+}
+```
+
+Give the same seat under `diff`. Every seat, whatever its runner, gets the same treatment from the gate: a time limit, a check that the answer is a review with one verdict, one more ask when the answer is in the wrong shape, and the record of what ran.
+
+| Field | What it does |
+|---|---|
+| `command` | The program and its arguments, with `{model}`, `{effort}`, `{minutes}`, `{stage}`, `{promptFile}`, `{prompt}` and `{cwd}` filled in. It runs in the worktree, must read the repository itself, and must not write to it. Its stdout is the review; a non-zero exit, a timeout or no text is a failed seat. |
+| `family` | Whose model it is. A seat never reviews work its own family wrote, so name it truthfully. |
+| `models` | Optional. A command that prints the models the program can run, one per line, the ID first. With it, a `*` in `model` resolves to the newest listed version and an unlisted model is refused before a round. Without it, the model is passed as written and a `*` is refused. |
+| `fallback` | Optional. Another `model` (and `effort`, `minutes`) to run once when the first gave no review at all. A fallback that is not listed does not stop the seat: it runs without one, and `shepherd gate roster` says so. |
+| `env` | Optional. Variables added to this seat's process, and to its `models` command, for a program that takes its credentials or endpoint from the environment. Settings are printed by `gate settings` and hashed into the policy, so name a mode or a file here, never a secret. |
+
+Three runners are built in for the CLIs whose own reports the gate can check. They take the same `model`, `effort`, `minutes`, `fallback` and `env`, and need no `command`:
+
+- `codex` and `claude` report which model answered, and an answer from another model is refused.
+- `agy` seats any model `agy models` lists, on the sign-in agy already has. A name is tried with its effort (`gemini-4-neon-high`) and then as written (`gemini-pro-orchestrator`). The seat's family follows the model's name, so a `claude-...` model through agy is an `anthropic` reviewer. To review on Vertex AI with Application Default Credentials instead of agy's sign-in, set `"env": { "AGY_ADC_AUTH": "1", "AGY_REVIEW_SETTINGS": "{\"modelProvider\":\"\"}" }` on the seat.
+
+The shipped seats (`gemini` on agy, `codex`, `claude`) are only defaults for the tools many people have. `shepherd init` keeps the ones installed on your machine, and any of them can be replaced as above or removed with `null`. `shepherd gate roster` shows what each seat resolves to before any round.
 
 ## Who orchestrates
 

@@ -8,6 +8,7 @@ import {
 	countCheck,
 	countedRounds,
 	agyListing,
+	lineListing,
 	agyTries,
 	blockingFindings,
 	CAPACITY,
@@ -100,13 +101,49 @@ describe("roster resolution", () => {
 	});
 	it("refuses before a round what a runner's own list disproves", () => {
 		expect(resolve("codex", "gpt-*-luna", "ultra", codex())).toEqual({ error: expect.stringMatching(/^gpt-6-luna has no effort ultra/) });
-		expect(resolve("agy", "gemini-*-argon", "xhigh", agy)).toEqual({ error: "agy lists no gemini-*-argon-xhigh" });
+		expect(resolve("agy", "gemini-*-argon", "xhigh", agy)).toEqual({ error: "agy lists neither gemini-*-argon-xhigh nor gemini-*-argon" });
 		expect(resolve("claude", "Fable 5", "medium")).toHaveProperty("error");
 		expect(resolve("claude", "opus", "ultra")).toHaveProperty("error");
 	});
 });
 
 describe("settings", () => {
+	it("seats any model agy lists, in that model's own family", () => {
+		// agy names most models with their effort and some without, and serves more than one family.
+		const listed = ["gemini-4-neon-high", "gemini-5-neon-high", "gemini-pro-orchestrator", "claude-opus-5-5-high"].map((id) => ({ id }));
+		expect(resolve("agy", "gemini-*-neon", "high", listed)).toEqual({ id: "gemini-5-neon-high" });
+		expect(resolve("agy", "gemini-pro-orchestrator", "high", listed)).toEqual({ id: "gemini-pro-orchestrator" });
+		expect(resolve("agy", "claude-opus-5-5", "high", listed)).toEqual({ id: "claude-opus-5-5-high" });
+		const gemini = (seat: object) => loadSettings(defaults, { diff: { seats: { gemini: seat } } });
+		expect(gemini({}).diff.seats.gemini.family).toBe("google");
+		// A Claude model through agy is an anthropic reviewer: it never reviews Claude's work, whatever the seat is called.
+		const claudeOnAgy = gemini({ model: "claude-opus-*", fallback: null });
+		expect(claudeOnAgy.diff.seats.gemini.family).toBe("anthropic");
+		expect(expectedSeats(claudeOnAgy, "diff", "claude")).toEqual({ error: expect.stringContaining("needs 2 reviewers outside the anthropic family") });
+		expect(expectedSeats(claudeOnAgy, "diff", "codex")).toEqual(["gemini", "claude"]);
+		expect(() => gemini({ model: "claude-opus-*", family: "google", fallback: null })).toThrow(/diff\.seats\.gemini\.family: claude-opus-\* is a model of the anthropic family/);
+		expect(() => gemini({ model: "claude-opus-*" })).toThrow(/diff\.seats\.gemini\.fallback\.model: gemini-\*-argon is a model of the google family/);
+		// A seat's environment is names and strings.
+		expect(gemini({ env: { AGY_ADC_AUTH: "1" } }).diff.seats.gemini.env).toEqual({ AGY_ADC_AUTH: "1" });
+		expect(() => gemini({ env: { "BAD NAME": "1" } })).toThrow(/diff\.seats\.gemini\.env: must be an object of environment variable names/);
+		expect(() => gemini({ env: { N: 1 } })).toThrow(/diff\.seats\.gemini\.env: must be/);
+	});
+	it("gives a seat defined by its own command the same checks as a built-in runner", () => {
+		const seat = { runner: "command", family: "google", model: "gem-*-pro", effort: "high", minutes: 5, command: ["my-cli", "{model}"] };
+		const own = (more: object) => loadSettings(defaults, { diff: { seats: { mine: { ...seat, ...more } } } }).diff.seats.mine;
+		// Its own list resolves a pattern and refuses a model the program cannot run; IDs keep the program's own shape.
+		const listed = lineListing("Fetching...\ngem-2-pro\tGem 2 Pro\ngem-3-pro  (preview)\nqwen2.5-coder:32b\ngoogle/gem-9-flash\n\n");
+		expect(listed.map((m) => m.id)).toEqual(["Fetching...", "gem-2-pro", "gem-3-pro", "qwen2.5-coder:32b", "google/gem-9-flash"]);
+		expect(resolve("command", "gem-*-pro", "high", listed)).toEqual({ id: "gem-3-pro" });
+		expect(resolve("command", "qwen2.5-coder:32b", "high", listed)).toEqual({ id: "qwen2.5-coder:32b" });
+		expect(resolve("command", "gem-*-ultra", "high", listed)).toEqual({ error: "the seat's models command lists no gem-*-ultra" });
+		// Without a list the model is passed as written, so a pattern is refused rather than handed to the program.
+		expect(resolve("command", "gem-3-pro", "high")).toEqual({ id: "gem-3-pro" });
+		expect(resolve("command", "gem-*-pro", "high")).toEqual({ error: expect.stringContaining('has no "models" command') });
+		expect(own({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } })).toMatchObject({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } });
+		expect(() => own({ models: [] })).toThrow(/diff\.seats\.mine\.models: must be a command/);
+		expect(() => loadSettings(defaults, { diff: { seats: { codex: { models: ["codex", "models"] } } } })).toThrow(/diff\.seats\.codex\.models: is for the command runner/);
+	});
 	it("merges overrides field by field and refuses a setting that breaks a rule", () => {
 		const s = loadSettings(defaults, { diff: { seats: { codex: { effort: "medium" } } }, plan: { seats: { gemini: { fallback: null } } } });
 		expect(s.diff.seats.codex).toEqual({ ...defaults.diff.seats.codex, family: "openai", effort: "medium" });
