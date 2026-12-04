@@ -8,6 +8,7 @@ import {
 	countCheck,
 	countedRounds,
 	agyListing,
+	lineListing,
 	agyTries,
 	blockingFindings,
 	CAPACITY,
@@ -126,6 +127,22 @@ describe("settings", () => {
 		expect(gemini({ env: { AGY_ADC_AUTH: "1" } }).diff.seats.gemini.env).toEqual({ AGY_ADC_AUTH: "1" });
 		expect(() => gemini({ env: { "BAD NAME": "1" } })).toThrow(/diff\.seats\.gemini\.env: must be an object of environment variable names/);
 		expect(() => gemini({ env: { N: 1 } })).toThrow(/diff\.seats\.gemini\.env: must be/);
+	});
+	it("gives a seat defined by its own command the same checks as a built-in runner", () => {
+		const seat = { runner: "command", family: "google", model: "gem-*-pro", effort: "high", minutes: 5, command: ["my-cli", "{model}"] };
+		const own = (more: object) => loadSettings(defaults, { diff: { seats: { mine: { ...seat, ...more } } } }).diff.seats.mine;
+		// Its own list resolves a pattern and refuses a model the program cannot run; IDs keep the program's own shape.
+		const listed = lineListing("Fetching...\ngem-2-pro\tGem 2 Pro\ngem-3-pro  (preview)\nqwen2.5-coder:32b\ngoogle/gem-9-flash\n\n");
+		expect(listed.map((m) => m.id)).toEqual(["Fetching...", "gem-2-pro", "gem-3-pro", "qwen2.5-coder:32b", "google/gem-9-flash"]);
+		expect(resolve("command", "gem-*-pro", "high", listed)).toEqual({ id: "gem-3-pro" });
+		expect(resolve("command", "qwen2.5-coder:32b", "high", listed)).toEqual({ id: "qwen2.5-coder:32b" });
+		expect(resolve("command", "gem-*-ultra", "high", listed)).toEqual({ error: "the seat's models command lists no gem-*-ultra" });
+		// Without a list the model is passed as written, so a pattern is refused rather than handed to the program.
+		expect(resolve("command", "gem-3-pro", "high")).toEqual({ id: "gem-3-pro" });
+		expect(resolve("command", "gem-*-pro", "high")).toEqual({ error: expect.stringContaining('has no "models" command') });
+		expect(own({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } })).toMatchObject({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } });
+		expect(() => own({ models: [] })).toThrow(/diff\.seats\.mine\.models: must be a command/);
+		expect(() => loadSettings(defaults, { diff: { seats: { codex: { models: ["codex", "models"] } } } })).toThrow(/diff\.seats\.codex\.models: is for the command runner/);
 	});
 	it("merges overrides field by field and refuses a setting that breaks a rule", () => {
 		const s = loadSettings(defaults, { diff: { seats: { codex: { effort: "medium" } } }, plan: { seats: { gemini: { fallback: null } } } });

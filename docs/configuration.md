@@ -92,28 +92,36 @@ If one reviewer cannot read the input, Shepherd retries that reviewer once. On a
 
 ## Any model, through any CLI
 
-A seat is only settings: which program runs, which model it asks for, and what environment it runs in. Nothing ties a family to one tool.
+How a model is reached is your choice. A seat is only settings: the program to run, the model to ask it for, and the environment it runs in. Shepherd needs nothing from that program except a review on its stdout, so Gemini through agy, Gemini through another CLI, a model behind your company's gateway and a local model are all the same kind of seat.
+
+To define a seat your own way, use the `command` runner. This replaces the shipped `gemini` seat with a program of yours:
 
 ```json
 {
-  "diff": {
-    "seats": {
-      "gemini": { "model": "gemini-*-hydrogen", "fallback": { "model": "gemini-*-carbon", "effort": "medium" } },
-      "vertex": { "runner": "agy", "model": "gemini-*-neon", "effort": "high", "minutes": 20,
-                  "env": { "AGY_ADC_AUTH": "1", "AGY_REVIEW_SETTINGS": "{\"modelProvider\":\"\"}" } },
-      "api": { "runner": "command", "family": "google", "model": "gemini-4-neon", "effort": "high", "minutes": 20,
-               "command": ["my-gemini-review", "--model", "{model}", "--prompt-file", "{promptFile}"] }
-    }
-  }
+  "plan": { "seats": { "gemini": { "runner": "command", "family": "google", "model": "gemini-*-pro",
+    "command": ["your-gemini-cli", "--model", "{model}", "--effort", "{effort}", "--prompt-file", "{promptFile}"],
+    "models": ["your-gemini-cli", "models"],
+    "fallback": { "model": "gemini-*-flash" },
+    "env": { "YOUR_CLI_PROFILE": "review" } } } }
 }
 ```
 
-- **The `agy` runner seats any model `agy models` lists**, on the sign-in agy already has. A name is tried with its effort (`gemini-4-neon-high`) and then as written (`gemini-pro-orchestrator`); a `*` stands for a dotted version number. The seat's family follows the model's name, so a `claude-...` model through agy is an `anthropic` reviewer and is never seated on Claude's work.
-- **`env` adds variables to one seat's process**, for a CLI that takes its credentials or endpoint from the environment. The `vertex` seat above reviews on Vertex AI with Application Default Credentials instead of agy's sign-in. The model list is read with the same variables. Settings are printed by `gate settings` and hashed into the policy, so name a mode or a file here, never a secret.
-- **A fallback is optional.** Accounts list different models. When the runner does not list a seat's fallback, the seat runs without it, and `shepherd gate roster` says so. The model a seat reviews on must be listed.
-- **The `command` runner is any other program**: another vendor's CLI, a script that calls an API, a local model. Its stdout is the review, and a non-zero exit is a failed seat. It names its own `family`.
+Give the same seat under `diff`. Every seat, whatever its runner, gets the same treatment from the gate: a time limit, a check that the answer is a review with one verdict, one more ask when the answer is in the wrong shape, and the record of what ran.
 
-`shepherd gate roster` shows what each seat resolves to before any round.
+| Field | What it does |
+|---|---|
+| `command` | The program and its arguments, with `{model}`, `{effort}`, `{minutes}`, `{stage}`, `{promptFile}`, `{prompt}` and `{cwd}` filled in. It runs in the worktree, must read the repository itself, and must not write to it. Its stdout is the review; a non-zero exit, a timeout or no text is a failed seat. |
+| `family` | Whose model it is. A seat never reviews work its own family wrote, so name it truthfully. |
+| `models` | Optional. A command that prints the models the program can run, one per line, the ID first. With it, a `*` in `model` resolves to the newest listed version and an unlisted model is refused before a round. Without it, the model is passed as written and a `*` is refused. |
+| `fallback` | Optional. Another `model` (and `effort`, `minutes`) to run once when the first gave no review at all. A fallback that is not listed does not stop the seat: it runs without one, and `shepherd gate roster` says so. |
+| `env` | Optional. Variables added to this seat's process, and to its `models` command, for a program that takes its credentials or endpoint from the environment. Settings are printed by `gate settings` and hashed into the policy, so name a mode or a file here, never a secret. |
+
+Three runners are built in for the CLIs whose own reports the gate can check. They take the same `model`, `effort`, `minutes`, `fallback` and `env`, and need no `command`:
+
+- `codex` and `claude` report which model answered, and an answer from another model is refused.
+- `agy` seats any model `agy models` lists, on the sign-in agy already has. A name is tried with its effort (`gemini-4-neon-high`) and then as written (`gemini-pro-orchestrator`). The seat's family follows the model's name, so a `claude-...` model through agy is an `anthropic` reviewer. To review on Vertex AI with Application Default Credentials instead of agy's sign-in, set `"env": { "AGY_ADC_AUTH": "1", "AGY_REVIEW_SETTINGS": "{\"modelProvider\":\"\"}" }` on the seat.
+
+The shipped seats (`gemini` on agy, `codex`, `claude`) are only defaults for the tools many people have. `shepherd init` keeps the ones installed on your machine, and any of them can be replaced as above or removed with `null`. `shepherd gate roster` shows what each seat resolves to before any round.
 
 ## Who orchestrates
 

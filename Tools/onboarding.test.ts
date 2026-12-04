@@ -374,6 +374,46 @@ else [ "$1" = models ] || exit 7; printf 'gemini-9-neon-high\\tN\\ngemini-9-carb
 	expect(signedOut.code).toBe(2);
 });
 
+it("lets a consumer define a seat with any program: its own model list, a pattern and a fallback", () => {
+	const p = project();
+	// A stand-in for whatever CLI reaches the model: it lists its models, and its newest model gives no answer.
+	p.executable("my-cli", `[ "$PROFILE" = review ] || exit 5
+case "$1" in
+models) printf 'gem-2-pro\\tGem 2 Pro\\ngem-3-pro\\tGem 3 Pro\\ngem-3-flash\\tGem 3 Flash\\n' ;;
+gem-3-pro) echo "quota exceeded" >&2; exit 3 ;;
+gem-3-flash) printf '%s\\n' "Reviewed input: $2" 'Could not verify: none' 'SCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 10, Proof of outcome 10' 'BLOCKING: 0' 'VERDICT: PASS' ;;
+*) exit 4 ;;
+esac`);
+	const mine = (more: object) => ({ family: "google", runner: "command", model: "gem-*-pro", effort: "high", minutes: 1, command: ["my-cli", "{model}", "{stage}"], env: { PROFILE: "review" }, ...more });
+	const stage = (seat: object) => ({ count: 1, seats: { gemini: null, codex: null, claude: null, mine: seat } });
+	const settings = (seat: object) => {
+		mkdirSync(p.home, { recursive: true });
+		writeFileSync(join(p.home, "config.json"), JSON.stringify({ plan: stage(seat), diff: stage(seat) }));
+	};
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ tracker: { kind: "github" }, decision: { by: "owner" }, simplify: null }));
+	p.commit();
+	p.run("git", "switch", "-qc", "change");
+	// A pattern has nothing to resolve against until the seat says how to list its models.
+	settings(mine({}));
+	expect(p.cli("gate", "roster", "--author", "claude").out).toContain('REFUSED plan.mine: gem-*-pro is a pattern, and this seat has no "models" command');
+	settings(mine({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } }));
+	expect(p.cli("gate", "roster", "--author", "claude").out).toMatch(/plan +mine +command +gem-3-pro high, 1m; fallback gem-3-flash high, 1m/);
+	// An unlisted fallback is named and left out; an unlisted model is refused.
+	settings(mine({ models: ["my-cli", "models"], fallback: { model: "gem-*-nano" } }));
+	expect(p.cli("gate", "roster", "--author", "claude").out).toContain("no fallback (the seat's models command lists no gem-*-nano)");
+	settings(mine({ model: "gem-*-ultra", models: ["my-cli", "models"] }));
+	expect(p.cli("gate", "roster", "--author", "claude").code).toBe(2);
+	// The round: the first model gives no review, and the fallback's review is the seat's answer.
+	settings(mine({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } }));
+	mkdirSync(join(p.root, "docs/plans"), { recursive: true });
+	writeFileSync(join(p.root, "docs/plans/change.md"), "# Plan\n## Acceptance criteria\n1. Print hello.\n");
+	const round = p.cli("gate", "plan", "docs/plans/change.md", "--author", "claude");
+	expect(round.out).toMatch(/mine +gem-3-pro \(requested, via my-cli\) high +FAILED \(exit 3\)/);
+	expect(round.out).toMatch(/mine +gem-3-flash \(requested, via my-cli\) high +PASS 40\/40/);
+	expect(round.code).toBe(0);
+	expect(p.cli("gate", "proceed").out).toContain("Plan: pass run 1 (mine 40/40)");
+});
+
 it("resolves an SSH host alias to the real GitHub host", () => {
 	const p = project();
 	// A second account's alias, an enterprise alias over an ssh:// URL, and a name the SSH configuration does not know.

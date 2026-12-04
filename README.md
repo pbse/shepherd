@@ -91,7 +91,7 @@ shepherd doctor
 - For use across repositories, Shepherd can read an existing private env file such as `~/.shepherd/.env`. A custom program can make review decisions. Scripts and desktop agents can pass setup choices as flags. [Setup options](docs/configuration.md#first-install)
 - Run `shepherd doctor` from the repository where you want to use Shepherd. In a desktop agent, use `shepherd doctor --author codex` or your configured author name.
 
-**You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. Git 2.40 or newer and the GitHub CLI (`gh`), signed in. At least one reviewer tool from a different model family than the agent you write with (for example Codex if you write with Claude Code).
+**You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. Git 2.40 or newer and the GitHub CLI (`gh`), signed in. At least one reviewer from a different model family than the agent you write with: Codex, Claude Code or agy work out of the box, and any other program can be configured as a seat.
 
 ## Use
 
@@ -138,7 +138,7 @@ In repositories without team settings, `shepherd init` adapts these defaults to 
 
 | | |
 |---|---|
-| Reviewers | Two per stage: Gemini, plus Codex or Claude, whichever did not write the work |
+| Reviewers | Two per stage, from the tools you have: Gemini (through agy), plus Codex or Claude, whichever did not write the work. [Any program can be a seat](docs/configuration.md#any-model-through-any-cli) |
 | Plan bar | 38 of 40 from each reviewer |
 | After 2 failed rounds | A decision model (Jev) picks the next step |
 | After 5 completed reviews | Only you decide |

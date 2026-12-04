@@ -29,6 +29,7 @@ import { HOME, ignoreTmp, loadConfig, preferredAuthor, SKILL_DIR } from "./confi
 import {
 	AXES,
 	agyListing,
+	lineListing,
 	agyTries,
 	cleanStart,
 	closeRefusals,
@@ -300,12 +301,19 @@ const REASK = "Your previous answer below was refused. Reopen the required plan 
 
 // What each runner lists, read once per command; Claude lists nothing, and its CLI resolves an alias to the newest.
 const listings = new Map<string, ReturnType<typeof codexListing> | { error: string }>();
-function listing(runner: Runner, env: Record<string, string> = {}) {
+function listing(runner: Runner, env: Record<string, string> = {}, models?: string[]) {
 	// A seat's own environment can select other credentials, which list other models.
-	const key = `${runner} ${JSON.stringify(env)}`;
-	if (runner === "claude" || runner === "command" || listings.has(key)) return listings.get(key);
+	const key = `${runner} ${JSON.stringify([env, models])}`;
+	if (runner === "claude" || (runner === "command" && !models) || listings.has(key)) return listings.get(key);
 	try {
-		if (runner === "codex") {
+		if (runner === "command") {
+			// The seat's own list, read in the environment its reviews run in.
+			const [cmd, ...args] = models!;
+			const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 30_000, env: { ...process.env, ...env } });
+			const listed = r.status === 0 ? lineListing(r.stdout) : [];
+			if (!listed.length) throw new Error(`${basename(cmd)} listed no models (${(r.stderr || r.error?.message || r.stdout || `exit ${r.status}`).trim().split("\n").at(-1)}); check the seat's "models" command`);
+			listings.set(key, listed);
+		} else if (runner === "codex") {
 			const cache = join(homedir(), ".codex/models_cache.json");
 			if (!existsSync(cache)) throw new Error(`no ${cache}; run any codex command once to fetch the model list`);
 			listings.set(key, codexListing(readFileSync(cache, "utf8")));
@@ -342,7 +350,7 @@ type Call = {
 function seatCall(stage: Stage, seat: string): Call | string {
 	const s = cfg[stage].seats[seat];
 	const pick = (model: string, effort: string) => {
-		const list = listing(s.runner, s.env);
+		const list = listing(s.runner, s.env, s.models);
 		return list && "error" in list ? list : resolve(s.runner, model, effort, list);
 	};
 	const primary = pick(s.model, s.effort);
@@ -1097,8 +1105,10 @@ async function round(stage: string, file: string, args: string[]) {
 				// answer refused for its lines is asked once more, of the model that gave it. Each happens once per seat, in
 				// either order: a Gemini fallback agy-review already used is not offered again.
 				const usedFallback: boolean = c.runner === "agy" && a.tries.some((t) => t.model === c?.fallback?.id && t.model !== c?.id);
+				// A command seat's fallback runs once when its program gave no review at all (an exit, a timeout, no text); an
+				// answer in the wrong lines is asked again of the model that gave it.
 				c =
-					c.runner === "claude" && a.capacity && c.fallback
+					c.fallback && ((c.runner === "claude" && a.capacity) || (c.runner === "command" && !!a.why && !a.malformed))
 						? { ...c, ...c.fallback, fallback: undefined }
 						: a.malformed && !c.reask
 							? { ...c, ...(usedFallback ? { ...c.fallback, fallback: undefined } : {}), reask: { why: a.why ?? "", review: a.review } }
