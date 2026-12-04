@@ -2,9 +2,16 @@
 
 Shepherd takes one ticket all the way to your main branch.
 
+<p align="center">
+  <img src="docs/media/shepherd-flow.gif" width="100%" alt="Animation: Shepherd carries ticket ABC-123 through six stages. Claude Code picks it up and writes a plan. Gemini and Codex review the plan; round 1 misses the 38 of 40 bar, the plan is fixed and round 2 passes. Claude Code writes the code. The same reviewers pass the exact diff while lint, types and tests run. The pull request opens with the review receipts and CI goes green. You approve that exact commit and it merges.">
+</p>
+
 Your coding agent (Claude Code or Codex) does the work. **Other AI models check it twice**: once on the plan, once on the exact code. **You approve the merge.** A small tool keeps score, so nothing moves forward unless the reviews say it can.
 
 ## How it works
+
+<details>
+<summary>The same flow as a diagram</summary>
 
 ```mermaid
 flowchart TD
@@ -23,6 +30,8 @@ flowchart TD
     G1 -. "failed twice in a row" .-> D["Decider or you<br/>choose the next step"]
     G2 -. "failed twice in a row" .-> D
 ```
+
+</details>
 
 Steps 2 and 4 are the two gates: the same reviewers, first on the plan, then on the code.
 
