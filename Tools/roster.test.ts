@@ -9,6 +9,8 @@ import {
 	countedRounds,
 	agyListing,
 	lineListing,
+	seatSpec,
+	splitWords,
 	agyTries,
 	blockingFindings,
 	CAPACITY,
@@ -143,6 +145,27 @@ describe("settings", () => {
 		expect(own({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } })).toMatchObject({ models: ["my-cli", "models"], fallback: { model: "gem-*-flash" } });
 		expect(() => own({ models: [] })).toThrow(/diff\.seats\.mine\.models: must be a command/);
 		expect(() => loadSettings(defaults, { diff: { seats: { codex: { models: ["codex", "models"] } } } })).toThrow(/diff\.seats\.codex\.models: is for the command runner/);
+	});
+	it("reads a seat written as words or as an object, for shepherd init --seat", () => {
+		expect(splitWords(`a "b c" d\\ e 'f "g"' h="i j"  `)).toEqual(["a", "b c", "d e", 'f "g"', "h=i j"]);
+		expect(() => splitWords('a "b')).toThrow(/unclosed "/);
+		expect(splitWords('"cost \\$5 \\"now\\" c:\\dir" \'it\\$\'')).toEqual(['cost $5 "now" c:\\dir', "it\\$"]);
+		const words = seatSpec(`name=gemini family=google model=gem-3-pro command="my-cli --model {model} --note 'a b' {promptFile}" models="my-cli models" fallback.minutes=5 fallback=gem-3-flash env.PROFILE=review minutes=25 stage=plan first`);
+		expect(words).toEqual({ name: "gemini", stages: ["plan"], first: true, seat: {
+			family: "google", model: "gem-3-pro", runner: "command", minutes: 25, command: ["my-cli", "--model", "{model}", "--note", "a b", "{promptFile}"],
+			models: ["my-cli", "models"], fallback: { model: "gem-3-flash", minutes: 5 }, env: { PROFILE: "review" },
+		} });
+		// The same seat as an object carries any setting a seat has; a built-in runner needs no command.
+		expect(seatSpec({ name: "deep", stage: "diff", runner: "agy", model: "gemini-pro-orchestrator", fallback: null })).toEqual({ name: "deep", stages: ["diff"], first: false, seat: { runner: "agy", model: "gemini-pro-orchestrator", fallback: null } });
+		expect(seatSpec("name=codex fallback=none").seat).toEqual({ fallback: null });
+		expect(seatSpec("name=x model=m stage=both").stages).toEqual(["plan", "diff"]);
+		for (const [bad, why] of [["family=google", /needs name=/], ["name=x", /needs at least one setting/], ["name=x colour=red", /unknown field colour/], ["name=x model", /model needs a value/], ["name=x model=m stage=merge", /stage is plan, diff or both/]] as const)
+			expect(() => seatSpec(bad)).toThrow(why);
+		// What the words give is settings: the loader accepts it as it stands.
+		expect(loadSettings(defaults, { plan: { seats: { gemini: { ...words.seat, effort: "high" } } } }).plan.seats.gemini.command?.[0]).toBe("my-cli");
+		// A later file's null drops what an earlier one gave the seat for another program.
+		const back = loadSettings(defaults, { plan: { seats: { gemini: { ...words.seat, effort: "high" } } } }, { plan: { seats: { gemini: { runner: "agy", family: "google", model: "gemini-*-neon", command: null, models: null, env: null, fallback: null } } } });
+		expect(back.plan.seats.gemini).toEqual({ family: "google", runner: "agy", model: "gemini-*-neon", effort: "high", minutes: 25 });
 	});
 	it("merges overrides field by field and refuses a setting that breaks a rule", () => {
 		const s = loadSettings(defaults, { diff: { seats: { codex: { effort: "medium" } } }, plan: { seats: { gemini: { fallback: null } } } });

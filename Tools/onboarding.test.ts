@@ -414,6 +414,52 @@ esac`);
 	expect(p.cli("gate", "proceed").out).toContain("Plan: pass run 1 (mine 40/40)");
 });
 
+it("defines reviewer seats at setup: as words, as JSON, added later, and in the personal file over a team's", () => {
+	const p = project();
+	p.executable("my-cli", `case "$1" in models) printf 'llama-7\\nllama-small\\n' ;; *) echo ok ;; esac`);
+	const words = `name=gemini family=google model=gem-3-pro command="my-cli --model {model} --note 'a b' {promptFile}"`;
+	const machine = () => JSON.parse(readFileSync(join(p.home, "machine.json"), "utf8"));
+	const roster = () => p.cli("gate", "roster", "--author", "claude").out;
+	// First setup: the shipped gemini seat is reached by this program instead, and nothing of agy's is left on it.
+	expect(p.cli("init", "--author", "claude", "--decider", "owner", "--tracker", "github", "--seat", words).out).toContain("Reviewer seats: gemini (plan, diff)");
+	expect(machine().plan.seats.gemini).toEqual({ family: "google", model: "gem-3-pro", command: ["my-cli", "--model", "{model}", "--note", "a b", "{promptFile}"], runner: "command", fallback: null });
+	expect(machine().plan.count).toBeUndefined();
+	expect(roster()).toMatch(/plan +gemini +command +gem-3-pro high, 15m\n/);
+	// Added later, with nothing else said: the decider and the tracker stay, and the new seat goes first at the plan only.
+	const deep = { name: "deep", stages: ["plan"], first: true, family: "meta", model: "llama-*", command: ["my-cli", "{model}"], models: ["my-cli", "models"], fallback: { model: "llama-small" }, env: { PROFILE: "review" } };
+	expect(p.cli("init", "--seat", JSON.stringify(deep)).code).toBe(0);
+	expect(machine()).toMatchObject({ decision: { by: "owner" }, tracker: { kind: "github" }, plan: { order: ["deep", "gemini", "codex", "claude"] } });
+	expect(machine().plan.seats.deep).toMatchObject({ effort: "high", minutes: 20, runner: "command", models: ["my-cli", "models"] });
+	expect(machine().diff.seats.deep).toBeUndefined();
+	expect(machine().diff.seats.gemini.runner).toBe("command");
+	expect(roster()).toMatch(/plan +deep +command +llama-7 high, 20m; fallback llama-small high, 20m\nplan +gemini +command +gem-3-pro/);
+	// The same seat from a file.
+	writeFileSync(join(p.root, "seat.json"), JSON.stringify([{ ...deep, name: "filed", first: false }]));
+	expect(p.cli("init", "--seat", "seat.json").out).toContain("Reviewer seats: filed (plan)");
+	expect(Object.keys(machine().plan.seats)).toEqual(["gemini", "deep", "filed"]);
+	// A mistake is named, and the profile stays as it was.
+	const saved = readFileSync(join(p.home, "machine.json"), "utf8");
+	expect(p.cli("init", "--seat", 'name=x family=f model=m command="no-such-cli {model}"').out).toContain("plan.seats.x: no-such-cli is not installed");
+	expect(p.cli("init", "--seat", 'name=x family=f model=m-* command="my-cli {model}"').out).toContain('has no "models" command');
+	expect(p.cli("init", "--seat", 'name=x model=m command="my-cli {model}"').out).toContain("plan.seats.x.family: missing");
+	expect(p.cli("init", "--seat", "name=x model=m colour=red").out).toContain("unknown field colour");
+	expect(p.cli("init", "--seat", "nowhere.json").out).toContain("nowhere.json is none of them");
+	expect(p.cli("init", "--personal").out).toContain("give at least one");
+	expect(readFileSync(join(p.home, "machine.json"), "utf8")).toBe(saved);
+	// A team file decides its reviewers: the owner's own seat goes in the personal file, which applies over it.
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ decision: { by: "owner" }, tracker: { kind: "github" }, simplify: null }));
+	p.commit();
+	expect(p.cli("init", "--seat", words).out).toContain("Add --personal");
+	expect(existsSync(join(p.home, "config.json"))).toBe(false);
+	expect(p.cli("init", "--personal", "--seat", words).out).toContain("config.json. It applies in every repository");
+	expect(JSON.parse(p.cli("gate", "settings").out).plan.seats.gemini).toMatchObject({ runner: "command", command: ["my-cli", "--model", "{model}", "--note", "a b", "{promptFile}"] });
+	expect(roster()).toMatch(/plan +gemini +command +gem-3-pro high, 15m\n/);
+	// A personal seat that cannot run is refused, and the file is put back.
+	const personal = readFileSync(join(p.home, "config.json"), "utf8");
+	expect(p.cli("init", "--personal", "--seat", 'name=codex family=openai model=m command="no-such-cli {model}"').out).toContain("no-such-cli is not installed");
+	expect(readFileSync(join(p.home, "config.json"), "utf8")).toBe(personal);
+});
+
 it("resolves an SSH host alias to the real GitHub host", () => {
 	const p = project();
 	// A second account's alias, an enterprise alias over an ssh:// URL, and a name the SSH configuration does not know.
