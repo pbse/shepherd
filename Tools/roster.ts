@@ -144,6 +144,8 @@ export function loadSettings(...layers: unknown[]): Settings {
 		for (const [name, seat] of Object.entries<any>(s[stage].seats)) {
 			const path = `${stage}.seats.${name}`;
 			if (isObject(seat) && !("family" in seat) && RUNNER_FAMILY[seat.runner]) seat.family = (seat.runner === "agy" && modelFamily(seat.model)) || RUNNER_FAMILY[seat.runner];
+			// A later file's null removes what an earlier file gave the seat for another program.
+			if (isObject(seat)) for (const key of ["command", "models", "env"]) if (seat[key] === null) delete seat[key];
 			// Rule 1 compares families, so an agy seat cannot serve one family's model under another family's name.
 			const sameFamily = (model: unknown, where: string) => {
 				const family = isObject(seat) && seat.runner === "agy" ? modelFamily(model) : undefined;
@@ -196,6 +198,67 @@ export function loadSettings(...layers: unknown[]): Settings {
 	});
 	check(s.merge, "merge", { command: text, maxBehind: [(v) => v === null || (Number.isInteger(v) && v >= 0), "a whole number of commits, or null for no limit"] });
 	return s as Settings;
+}
+
+// A line split into words the way a shell would: spaces separate, quotes group, and a backslash keeps the next
+// character (inside double quotes only before " \ $ and `, as in sh).
+export function splitWords(text: string): string[] {
+	const words: string[] = [];
+	let word: string | undefined;
+	let quote = "";
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (quote) {
+			if (c === quote) quote = "";
+			else if (c === "\\" && quote === '"' && '"\\$`'.includes(text[i + 1] ?? " ")) word = (word ?? "") + text[++i];
+			else word = (word ?? "") + c;
+		} else if (c === '"' || c === "'") {
+			quote = c;
+			word ??= "";
+		} else if (c === "\\" && i + 1 < text.length) word = (word ?? "") + text[++i];
+		else if (/\s/.test(c)) {
+			if (word !== undefined) words.push(word);
+			word = undefined;
+		} else word = (word ?? "") + c;
+	}
+	if (quote) throw new Error(`unclosed ${quote} in: ${text}`);
+	if (word !== undefined) words.push(word);
+	return words;
+}
+// One reviewer seat as `shepherd init --seat` takes it: its name, the stages it sits at, whether it goes first, and its
+// settings. Written as words (name=gemini family=google model=gem-3-pro command="my-cli {model} {promptFile}"), or as
+// the same object in JSON, where every field a seat can have is allowed.
+export type SeatSpec = { name: string; stages: Stage[]; first: boolean; seat: Record<string, unknown> };
+const SPEC_WORDS = "name, family, runner, model, effort, minutes, command, models, fallback, fallback.effort, fallback.minutes, env.NAME, stage, first";
+export function seatSpec(spec: string | Record<string, unknown>): SeatSpec {
+	const fail = (why: string): never => {
+		throw new Error(`--seat: ${why}`);
+	};
+	let fields: Record<string, any> = {};
+	if (typeof spec !== "string") fields = { ...spec };
+	else
+		for (const word of splitWords(spec)) {
+			const at = word.indexOf("=");
+			const [key, value] = at < 0 ? [word, ""] : [word.slice(0, at), word.slice(at + 1)];
+			const fallback = () => (isObject(fields.fallback) ? fields.fallback : {});
+			if (key === "first" && (at < 0 || value === "true")) fields.first = true;
+			else if (!value) fail(`${key} needs a value, as ${key}=...`);
+			else if (["name", "family", "runner", "model", "effort"].includes(key)) fields[key] = value;
+			else if (key === "minutes") fields.minutes = Number(value);
+			else if (key === "command" || key === "models") fields[key] = splitWords(value);
+			else if (key === "stage") fields.stages = value === "both" ? ["plan", "diff"] : [value];
+			else if (key === "fallback") fields.fallback = value === "none" ? null : { ...fallback(), model: value };
+			else if (key === "fallback.effort") fields.fallback = { ...fallback(), effort: value };
+			else if (key === "fallback.minutes") fields.fallback = { ...fallback(), minutes: Number(value) };
+			else if (/^env\.[A-Za-z_][A-Za-z0-9_]*$/.test(key)) fields.env = { ...fields.env, [key.slice(4)]: value };
+			else fail(`unknown field ${key}; the fields are ${SPEC_WORDS}`);
+		}
+	const { name, stages = fields.stage === undefined ? ["plan", "diff"] : [fields.stage].flat(), stage: _, first = false, ...seat } = fields;
+	if (!named(name) || !/^[A-Za-z][\w-]*$/.test(name)) fail("a seat needs name=<letters, digits, dashes>");
+	if (!Array.isArray(stages) || !stages.length || !stages.every((s) => s === "plan" || s === "diff")) fail(`${name}: stage is plan, diff or both`);
+	if (!Object.keys(seat).length) fail(`${name} needs at least one setting; the fields are ${SPEC_WORDS}`);
+	if (seat.command && !seat.runner) seat.runner = "command";
+	return { name, stages: [...new Set(stages as Stage[])], first: first === true, seat };
 }
 
 // Rule 1: who reviews. A stage's seats in order, without the family that wrote the work, the first `count` of them.

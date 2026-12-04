@@ -25,7 +25,7 @@ shepherd init --decider jev --key-file "$HOME/.config/team/decisions.env" --trac
 shepherd init --decider-command my-decider --tracker linear --accept-reviewers
 ```
 
-Use `--decider owner` to make the review decisions yourself. Use `--decider gpt-…` with your actual model name for OpenAI. A command with arguments, additional reviewer families and stage hooks use the existing configuration format below. Setup checks that a configured program is installed. The first actual review or decision verifies provider access.
+Define a reviewer of your own with `--seat` ([Any model, through any CLI](#any-model-through-any-cli)). Use `--decider owner` to make the review decisions yourself. Use `--decider gpt-…` with your actual model name for OpenAI. A command with arguments, additional reviewer families and stage hooks use the existing configuration format below. Setup checks that a configured program is installed. The first actual review or decision verifies provider access.
 
 The installer, doctor and runtime read the named credential from the process environment first. With an explicit `decision.keyFile`, they then check that file. Otherwise they check `.env` in the target repository’s main checkout, then `.env` in `~/.shepherd` (or `SHEPHERD_HOME`). Use `TYPESAFE_API_KEY` for Jev, `OPENAI_API_KEY` for OpenAI and `LINEAR_API_KEY` for Linear. Supply file paths at a prompt. Setup saves only the choices and any explicit path.
 
@@ -94,7 +94,21 @@ If one reviewer cannot read the input, Shepherd retries that reviewer once. On a
 
 How a model is reached is your choice. A seat is only settings: the program to run, the model to ask it for, and the environment it runs in. Shepherd needs nothing from that program except a review on its stdout, so Gemini through agy, Gemini through another CLI, a model behind your company's gateway and a local model are all the same kind of seat.
 
-To define a seat your own way, use the `command` runner. This replaces the shipped `gemini` seat with a program of yours:
+The quick way is to say it at setup. Each `--seat` defines one seat, and you can repeat it:
+
+```sh
+shepherd init --seat 'name=gemini family=google model=gem-3-pro command="your-gemini-cli --model {model} --prompt-file {promptFile}"'
+shepherd init --seat 'name=local family=meta model=llama-* command="your-cli run {model} {promptFile}" models="your-cli list" fallback=llama-small first'
+shepherd init --seat my-seat.json
+```
+
+- **As words.** `name`, `family`, `runner`, `model`, `effort`, `minutes`, `command`, `models`, `fallback` (a model, or `none`), `fallback.effort`, `fallback.minutes`, `env.NAME=value`, `stage` (`plan`, `diff` or `both`) and `first`. Quote a value that has spaces; `command` and `models` are split into arguments the way a shell would.
+- **As JSON.** An object with a `name` and any setting from the table below, optionally `stages` and `first`; or the path of a JSON file that holds one object or a list. Nothing a seat can be is left out.
+- **A name a shipped seat has** (`gemini`, `codex`, `claude`) changes how that seat is reached, and drops the old program's fallback and environment. A new name adds a seat; `first` seats it ahead of the others.
+- **Where it is saved.** In this machine's profile, with the rest of what setup chose, for repositories that have no team file. Setup keeps what the profile already had, so a seat can be added at any time. With `--personal` the seat goes into your own `~/.shepherd/config.json` instead, which applies in every repository and over a team file; there the seats are saved exactly as written.
+- **What is checked.** The seat's program must be installed, and its settings must be valid. A mistake is named and nothing is saved. The first review proves the program can answer.
+
+The same seat written by hand, in a settings file, uses the `command` runner. This replaces the shipped `gemini` seat with a program of yours:
 
 ```json
 {

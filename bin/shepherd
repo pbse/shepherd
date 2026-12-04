@@ -6,6 +6,7 @@
 #   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
 #   shepherd doctor            is this machine and repository ready?
 #   shepherd init [--force] [--author NAME] [--decider MODEL|--decider-command PROGRAM] [--key-file PATH] [--tracker github|linear] [--accept-reviewers]
+#                 [--seat SEAT]... [--personal]     define reviewer seats of your own: shepherd init --help
 set -eu
 
 # This script's real folder, through any symlink to it.
@@ -24,7 +25,23 @@ if [ "$#" -eq 2 ]; then
 	case $2 in -h|--help)
 		case $1 in
 			precheck) printf '%s\n' 'Usage: shepherd precheck [--full | --replay FILE...]' ;;
-			init) printf '%s\n' 'Usage: shepherd init [--force] [--author NAME] [--decider MODEL | --decider-command PROGRAM] [--key-file PATH] [--tracker github|linear] [--accept-reviewers]' ;;
+			init) cat <<'HELP'
+Usage: shepherd init [--force] [--author NAME] [--decider MODEL | --decider-command PROGRAM] [--key-file PATH]
+                     [--tracker github|linear] [--accept-reviewers] [--seat SEAT]... [--personal]
+
+--seat defines a reviewer seat of your own, reached by any program. Repeat it for more seats. A seat is words:
+  shepherd init --seat 'name=gemini family=google model=gem-3-pro command="my-cli --model {model} --prompt-file {promptFile}"'
+Fields: name, family, runner (command, agy, codex, claude), model, effort, minutes, command, models (a command that
+lists the program's models, so model can hold a *), fallback (a model, or none), fallback.effort, fallback.minutes,
+env.NAME=value, stage (plan, diff or both), first (seat it ahead of the others).
+In command: {model} {effort} {minutes} {stage} {promptFile} {prompt} {cwd}. The program's stdout is the review.
+A name that a shipped seat has (gemini, codex, claude) replaces how that seat is reached.
+A seat can also be a JSON object with any setting a seat has, or the path of a JSON file that holds one or a list.
+
+The seat is saved in this machine's profile, used in repositories without a team file. --personal saves it in your
+own settings instead, which apply in every repository, over a team file.
+HELP
+				;;
 			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | tree | handoff | clock | review-instruction | cap-report' ;;
 			*) usage ;;
 		esac
@@ -36,7 +53,7 @@ tool=${1:-}
 case $tool in
 	gate | precheck | tracker | metrics) file=$tool.ts ;;
 	doctor | init) file=setup.ts; set -- "$tool" "$@" ;;
-	*) sed -n '2,8p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+	*) sed -n '2,9p' "$self" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
 
 # Bun must not load the working directory's .env into a reviewer or a check; Node never does.
