@@ -22,6 +22,8 @@ type StageSeats = { count: number; order?: string[]; seats: Record<string, Seat>
 export type Decider = string | { command: string[] };
 export type Settings = {
 	github?: { repository?: string; issueRepository?: string; pushRemote?: string };
+	// The Shepherd revision a run must be (a tag or commit of Shepherd's own repository); unset, its upstream's default branch.
+	skill?: { ref: string };
 	base: string;
 	remote: string;
 	plansDir: string;
@@ -105,8 +107,11 @@ export function loadSettings(...layers: unknown[]): Settings {
 	const stages = (v: any) => whole(v) || (isObject(v) && whole(v.plan) && whole(v.diff) && Object.keys(v).length === 2);
 	check(s, "(top)", {
 		base: text, remote: [(v) => typeof v === "string", 'a remote name, or "" for a local base branch'], plansDir: text, tmpDir: text, rules: texts,
-		"github?": any, hooks: any, authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
+		"github?": any, "skill?": any, hooks: any, authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
 	});
+	// A later file's `"skill": null` removes an earlier file's pin.
+	if (s.skill == null) delete s.skill;
+	else check(s.skill, "skill", { ref: [(v) => named(v) && /^[A-Za-z0-9][\w./-]*$/.test(v) && !v.includes(".."), "a tag or a commit of Shepherd's repository"] });
 	if (s.github !== undefined) {
 		const repo: Field = [repoName, "owner/repo or host/owner/repo"];
 		check(s.github, "github", { "repository?": repo, "issueRepository?": repo, "pushRemote?": text });
@@ -573,6 +578,23 @@ export function changedNames(diff: string): string[] {
 		if (name) names.add(name);
 	}
 	return [...names];
+}
+// A delta round's diff as shown to the seats (SKILL.md rule 8), bounded three ways: at most `maxLines` lines, each cut
+// at `maxLine` characters, and no more than `maxChars` in all. `more` counts the lines left out and `clipped` the lines
+// cut short, so the input can say what a reviewer must read from git instead.
+export function clipDiff(lines: string[], maxLines: number, maxLine: number, maxChars: number): { lines: string[]; more: number; clipped: number } {
+	const kept: string[] = [];
+	let clipped = 0;
+	let size = 0;
+	for (const line of lines.slice(0, maxLines)) {
+		const cut = line.length > maxLine;
+		const text = cut ? `${line.slice(0, maxLine)} … ${line.length - maxLine} more characters` : line;
+		if (size + text.length > maxChars) break;
+		size += text.length + 1;
+		kept.push(text);
+		if (cut) clipped++;
+	}
+	return { lines: kept, more: lines.length - kept.length, clipped };
 }
 // A capped caller list's order (SKILL.md rule 8): non-test files before tests, a test being what the testFiles setting
 // matches, by each hit's path, else as git grep listed them. A pointer, not a claim that every live caller is in the cap.

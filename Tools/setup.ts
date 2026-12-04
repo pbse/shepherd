@@ -208,7 +208,10 @@ if (verb === "init") {
 		console.log(`${good === true ? "ok  " : good === "warn" ? "note" : "FAIL"} ${what}${good === true || !fix ? "" : `\n     -> ${fix}`}`);
 	};
 	line(true, `runtime: ${process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.versions.node}`}`);
-	line(has("git"), "git", "install git");
+	// `git merge-tree --merge-base`, which carries an approval across a rebase, arrived in Git 2.40.
+	const gitVersion = spawnSync("git", ["--version"], { encoding: "utf8" }).stdout?.match(/(\d+)\.(\d+)/);
+	const gitOk = !!gitVersion && (+gitVersion[1] > 2 || (+gitVersion[1] === 2 && +gitVersion[2] >= 40));
+	line(gitOk, `git ${gitVersion ? gitVersion[0] : "(not found)"}`, "install Git 2.40 or newer");
 	line(has("gh"), "GitHub CLI", "install the GitHub CLI");
 	const inRepo = ok("git", "rev-parse", "--show-toplevel");
 	line(inRepo, "inside a git repository", "run doctor in the repository you will work in");

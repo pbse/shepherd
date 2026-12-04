@@ -19,6 +19,7 @@ import {
 	timingSummary,
 	skippedRed,
 	orderHits,
+	clipDiff,
 	pendingRule7,
 	closeRefusals as refusals,
 	criteriaOf,
@@ -118,6 +119,11 @@ describe("settings", () => {
 		expect(() => loadSettings(defaults, { plan: { seats: { local: { runner: "command", model: "x", effort: "high", minutes: 5, command: ["review"] } } } })).toThrow(/plan\.seats\.local\.family: missing/);
 		expect(() => loadSettings(defaults, { generated: [{ paths: ["a.json"], step: "gen" }] })).toThrow(/must name a precheck step/);
 		expect(() => loadSettings(defaults, { bas: "trunk" })).toThrow(/\(top\)\.bas: unknown key/);
+		// A team pins one vetted Shepherd revision. A later file's null removes the pin, and the pin shows in the policy.
+		expect(loadSettings(defaults, { skill: { ref: "v1.4.0" } }).skill).toEqual({ ref: "v1.4.0" });
+		expect(loadSettings(defaults, { skill: { ref: "v1.4.0" } }, { skill: null }).skill).toBeUndefined();
+		expect(() => loadSettings(defaults, { skill: { ref: "--upload-pack=x" } })).toThrow(/skill\.ref: must be a tag or a commit/);
+		expect(policyOf(loadSettings(defaults, { skill: { ref: "v1.4.0" } }), loadSettings(defaults)).changed).toEqual(["skill.ref"]);
 	});
 	it("names the review policy by one hash and lists what differs from the defaults", () => {
 		const base = loadSettings(defaults);
@@ -499,6 +505,16 @@ describe("delta review input", () => {
 			"src/a/trigger.ts:1000",
 			"src/a/__tests__/t.test.ts:173",
 		]);
+	});
+	it("bounds a delta's diff by lines, by line length and by total size", () => {
+		const lines = ["@@ -1 +1 @@", `-${"x".repeat(5000)}`, `+${"y".repeat(5000)}`, " context", " more"];
+		const cut = clipDiff(lines, 4, 100, 10_000);
+		expect(cut.lines).toHaveLength(4);
+		expect(cut.lines[1]).toBe(`-${"x".repeat(99)} … 4901 more characters`);
+		expect(cut).toMatchObject({ more: 1, clipped: 2 });
+		// The size budget stops before the line that would pass it.
+		expect(clipDiff(lines, 400, 100, 150)).toEqual({ lines: [lines[0], cut.lines[1]], more: 3, clipped: 1 });
+		expect(clipDiff([" a", " b"], 400, 1000, 64_000)).toEqual({ lines: [" a", " b"], more: 0, clipped: 0 });
 	});
 	it("keeps each BLOCKING finding whole, across a blank line, up to the next finding or footer", () => {
 		const review = [

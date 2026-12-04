@@ -7,13 +7,12 @@
 # from a clean one, and the mandatory dual-review gate silently becomes a single reviewer.
 # This wrapper bakes in the correct flags and turns every silent failure into exit != 0.
 #
-# Model fallback: the primary is Gemini 4 Argon at medium effort, which finished full plan and
-# diff reviews in 3-10 minutes where Gemini 4 Carbon hit a 15-minute print timeout. Any Argon
-# failure restarts the review once on Carbon, under its own longer timeout. Both run at medium
-# effort because high timed out too often. Gemini models also return 429 RESOURCE_EXHAUSTED or 503 when Google's shared
-# capacity runs out (our project quota is nowhere near its limit), and agy then retries
-# silently for minutes, so the first 429/503 stops whichever attempt hits it (exit 7 when no
-# attempt is left). The caller's own fallback runs next instead of waiting out agy's retries.
+# Model fallback: any failure of the primary model restarts the review once on the fallback,
+# under the fallback's own timeout and effort. The gate passes both from the seat's settings
+# (shepherd.defaults.json); the defaults below apply only when this wrapper is run by hand.
+# Gemini models also return 429 RESOURCE_EXHAUSTED or 503 when shared capacity runs out, and agy
+# then retries silently for minutes, so the first 429/503 stops whichever attempt hits it (exit 7
+# when no attempt is left). The caller's own fallback runs next instead of waiting out agy's retries.
 #
 # Usage:  agy-review <repo-or-worktree-path> <prompt-file>
 #         agy-review <repo-or-worktree-path> -            # prompt on stdin

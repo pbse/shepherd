@@ -51,7 +51,7 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	const roster = gate("roster --stale-ok");
 	expect(roster.out).toContain("plan bar 38/40");
 	expect(roster.out).toContain("base main;");
-	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "gh-1-demo-worktrees/ABC-2-next"), create: `git worktree add -b ABC-2-next ${join(root, "gh-1-demo-worktrees/ABC-2-next")} main` });
+	expect(JSON.parse(gate("workspace ABC-2-next").out)).toMatchObject({ branch: "ABC-2-next", path: join(root, "gh-1-demo-worktrees/ABC-2-next"), create: `git worktree add --no-track -b ABC-2-next ${join(root, "gh-1-demo-worktrees/ABC-2-next")} main` });
 	expect(roster.out).toMatch(/plan\s+a\s+command\s+a high, 1m/);
 	expect(roster.out).toContain("decision: command:sh after 2/1 failed rounds");
 	sh("git checkout -q shepherd.config.json");
@@ -65,7 +65,12 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	seat("a", PLAN_PASS);
 	seat("b", PLAN_PASS);
 	expect(gate("plan .shepherd/tmp/m.md --author nobody --stale-ok").out).toContain("--author <claude|codex>");
+	// The key a simplicity line carries: the plan round's tree counts the untracked plan, which git write-tree leaves out.
+	const key = gate("tree").out.trim();
+	expect(key).toMatch(/^[0-9a-f]{10}\/[0-9a-f]{10}$/);
+	expect(key.split("/")[1]).not.toBe(sh("git write-tree").out.trim().slice(0, 10));
 	const plan = gate("plan .shepherd/tmp/m.md --author claude --stale-ok");
+	expect(plan.out).toContain(`gate: plan run 1, tree ${key.split("/")[1]}`);
 	expect(plan.out).toContain("gate: plan run 1");
 	expect(plan.code).toBe(0);
 	sh("git add -A");
@@ -100,6 +105,10 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	writeFileSync(join(repo, ".shepherd/tmp/issue.json"), JSON.stringify({ identifier: "gh-1", description: "Fix greeting", state: { name: "In progress" } }));
 	const handoff = gate('handoff --issue .shepherd/tmp/issue.json --next "The owner said to wait until tomorrow."');
 	expect(handoff.out).toContain("Handoff note: The owner said to wait until tomorrow.");
+	// The comment is posted to the ticket: it names the worktree and the review file, never this machine's paths.
+	expect(handoff.out).toContain("Worktree: gh-1-demo, branch ABC-1-demo");
+	expect(handoff.out).toContain("(diff-1-a.md)");
+	expect(handoff.out).not.toContain(root);
 	expect(handoff.out).toMatch(/Next: Follow the owner's explicit instructions and standing permissions first\. Use this route only when neither applies\. Run gate\.ts decide diff/);
 	const other = join(root, "operator checkout");
 	expect(sh(`git worktree add -q -b operator "${other}" main`).code).toBe(0);

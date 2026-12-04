@@ -36,6 +36,7 @@ export function policyOf(config: Settings, defaults: Settings, skillVersions: Re
 	const view = (s: Settings) => ({
 		authors: s.authors,
 		...(s.rules.length ? { rules: s.rules } : {}),
+		...(s.skill ? { skill: s.skill } : {}),
 		plan: { ...s.plan, order: s.plan.order ?? Object.keys(s.plan.seats) },
 		diff: { ...s.diff, order: s.diff.order ?? Object.keys(s.diff.seats) },
 		decision: s.decision,
@@ -84,6 +85,14 @@ export function loadConfig({ skipMachine = false } = {}) {
 	const targetBase = user.base ?? found.repo.base ?? defaultBase;
 	const named = refOf(targetRemote, targetBase);
 	if (named !== start && git("rev-parse", "--verify", "-q", named)) found = at(named);
+	if (!found.fork && !git("rev-parse", "--verify", "-q", named)) {
+		// With no default branch recorded for the remote, the shipped base name is a guess, and the team file that names the
+		// real base cannot be read from it. Say which of the two it is.
+		const unrecorded = remote && !remoteHead && git("remote", "get-url", remote);
+		throw new Error(`the base branch ${named} does not exist here. ` +
+			(unrecorded ? `This checkout has not recorded ${remote}'s default branch: run git remote set-head ${remote} -a and try again. Or ` : "Fetch it, or ") +
+			`set "base" and "remote" in ${userFile} ("remote": "" for a local branch).`);
+	}
 	if (!found.fork) throw new Error(`cannot find a shared commit with ${named}. Fetch the base branch and deepen a shallow clone before running Shepherd.`);
 	// A team may rely on defaults by omission. Even an empty committed config takes precedence over machine detection.
 	const useMachine = !skipMachine && !found.present && existsSync(machineFile);
