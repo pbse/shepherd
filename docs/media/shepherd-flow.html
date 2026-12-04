@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shepherd: one ticket, all the way to main</title>
+<!--
+	Source for docs/media/shepherd-flow.gif and .mp4.
+	Open in a browser to watch it loop. Space pauses, the arrow keys scrub, ?t=12.5 freezes one moment.
+	node docs/media/render.mjs renders the GIF, the MP4 and a still from this page.
+	Everything on screen is drawn by render(t) from the timeline TL below, so frames are exact.
+-->
+<style>
+	html, body { margin: 0; height: 100%; background: #0A0F1E; }
+	body { display: flex; align-items: center; justify-content: center; }
+	svg { display: block; width: min(100vw, calc(100vh * 16 / 9)); height: auto; }
+	body.capture { display: block; }
+	body.capture svg { width: 1280px; height: 720px; }
+	text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif; }
+	.mono { font-family: "SF Mono", ui-monospace, Menlo, Consolas, "Liberation Mono", monospace; }
+	.caps { letter-spacing: 1.4px; }
+</style>
+</head>
+<body>
+<svg id="stage" viewBox="0 0 1280 720" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="stage-title stage-desc">
+	<title id="stage-title">Shepherd: one ticket, all the way to main</title>
+	<desc id="stage-desc">Shepherd carries ticket ABC-123 through six stages. Claude Code picks it up and writes a plan. Gemini and Codex review the plan: round 1 misses the 38 of 40 bar, the plan is fixed, round 2 passes. Claude Code writes the code. The same reviewers pass the exact diff while lint, types and tests run. The pull request opens with the review receipts and CI goes green. The owner approves that exact commit and it merges. The owner's only two touches are the ticket and the merge.</desc>
+</svg>
+<script>
+"use strict";
+const W = 1280, H = 720, NS = "http://www.w3.org/2000/svg";
+const svg = document.getElementById("stage");
+const query = new URLSearchParams(location.search);
+const CAPTURE = query.has("capture");
+if (CAPTURE) document.body.classList.add("capture");
+
+// ---------- palette ----------
+const C = {
+	bg: "#0A0F1E", dots: "#19223B", panel: "#0F1729", raised: "#16203A", line: "#26324F",
+	text: "#E8EDF7", muted: "#8E9AB6", faint: "#5A6684",
+	agent: "#F0895A", gemini: "#6EA8FE", codex: "#D4DAE6", checks: "#2DD4BF",
+	pass: "#4ADE80", fail: "#F87171", decider: "#FBBF24", you: "#C084FC", flow: "#A5B4FC",
+};
+
+// ---------- timeline (seconds) ----------
+const TL = {
+	typeA: 0.45, typeB: 1.3,
+	enter: 1.5, started: 1.9, toPlan: 2.7, pickStamp: 2.9,
+	mv1: 3.5,
+	r1: 4.15, r1Score: 4.8, r1End: 5.3,
+	fix: 5.4, fixEnd: 6.2,
+	r2: 6.3, r2Score: 6.95, r2End: 7.45,
+	mv2: 7.9, toCode: 8.2, implA: 8.55, implB: 9.5,
+	mv3: 9.7,
+	cr: 10.35, lint: 10.9, gem: 11.4, types: 11.35, tests: 11.8, cod: 11.85, crEnd: 12.0,
+	mv4: 12.5, toPR: 12.8, receipts: 13.1, inReview: 13.3, ciA: 13.4, ci1: 13.85, ci2: 14.15, ci3: 14.45,
+	mv5: 14.9, waiting: 15.3, ask: 15.6, yes: 16.45, approved: 16.8,
+	mv6: 17.2, toDone: 17.5, merged: 17.8,
+	fade: 21.4,
+};
+const DUR = 22, MOVE = 0.6;
+
+const CAPS = [
+	[0, "›", "Start", "One ticket, one command."],
+	[TL.enter, "1", "Pick up", "Reads the ticket, makes a worktree, writes a plan."],
+	[TL.mv1, "2", "Plan review", "Two other model families score the plan: 38/40 each to pass."],
+	[TL.r1End, "2", "Plan review", "A miss goes back to be fixed, then both review it again."],
+	[TL.mv2, "3", "Implement", "Your agent writes the code in its own worktree."],
+	[TL.mv3, "4", "Code review", "Same reviewers, exact diff. Your lint, types and tests run alongside."],
+	[TL.mv4, "5", "PR + CI", "Commit, push, open the PR with the review receipts. CI goes green."],
+	[TL.mv5, "6", "Your approval", "The one human gate: you approve this exact commit."],
+	[TL.mv6, "✓", "Merged", "Your two touches: the ticket and the merge. Shepherd ran the rest."],
+];
+
+// ---------- helpers ----------
+const clamp01 = (x) => Math.max(0, Math.min(1, x));
+const E = {
+	lin: (x) => x,
+	out: (x) => 1 - Math.pow(1 - x, 3),
+	inOut: (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2),
+	back: (x) => 1 + 2.70158 * Math.pow(x - 1, 3) + 1.70158 * Math.pow(x - 1, 2),
+};
+// progress of a tween that starts at a and lasts d seconds
+const p = (t, a, d, e = E.out) => e(clamp01((t - a) / d));
+// visible from a to b with fades of f at each end
+const win = (t, a, b, f = 0.2) => Math.min(p(t, a, f), 1 - p(t, b - f, f, E.lin));
+const bump = (t, a, d) => Math.sin(Math.PI * clamp01((t - a) / d));
+const lerp = (a, b, k) => a + (b - a) * k;
+const rgb = (c) => (c[0] === "#" ? [1, 3, 5].map((i) => parseInt(c.slice(i, i + 2), 16)) : c.match(/[\d.]+/g).map(Number));
+const mix = (a, b, k) => { const A = rgb(a), B = rgb(b); return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * clamp01(k))).join(",")})`; };
+
+function el(tag, attrs, parent, text) {
+	const e = document.createElementNS(NS, tag);
+	for (const k in attrs) e.setAttribute(k, attrs[k]);
+	if (text !== undefined) e.textContent = text;
+	(parent || svg).appendChild(e);
+	return e;
+}
+function set(e, attrs) { for (const k in attrs) e.setAttribute(k, attrs[k]); }
+function txt(parent, x, y, s, size, attrs) {
+	return el("text", Object.assign({ x, y, "font-size": size, fill: C.text }, attrs || {}), parent, s);
+}
+const stroke = (color, w) => ({ fill: "none", stroke: color, "stroke-width": w, "stroke-linecap": "round", "stroke-linejoin": "round" });
+const circlePath = (x, y, r) => `M${x - r} ${y}a${r} ${r} 0 1 0 ${2 * r} 0a${r} ${r} 0 1 0 ${-2 * r} 0`;
+function hexPath(r) {
+	let d = "";
+	for (let i = 0; i < 6; i++) {
+		const a = (Math.PI / 180) * (60 * i - 90);
+		d += (i ? "L" : "M") + (r * Math.cos(a)).toFixed(2) + " " + (r * Math.sin(a)).toFixed(2);
+	}
+	return d + "Z";
+}
+
+const ICON = {
+	check: "M-5.5 0.5L-1.8 4.2L5.5-3.8",
+	cross: "M-4.5-4.5L4.5 4.5M4.5-4.5L-4.5 4.5",
+	code: "M-3.5-6L-9 0L-3.5 6M3.5-6L9 0L3.5 6",
+	doc: "M-6-8H2.5L7-3.5V8H-6ZM-2.5-1.5H3.5M-2.5 2H3.5M-2.5 5.5H1",
+	ticket: "M-8.5-6H8.5V-2A2 2 0 0 0 8.5 2V6H-8.5V2A2 2 0 0 0-8.5-2ZM-2.5-3.5V-2.5M-2.5 0.5V1.5M-2.5 3.5V4",
+	pr: circlePath(-5, -6.5, 2.2) + circlePath(-5, 6.5, 2.2) + circlePath(5, 6.5, 2.2) + "M-5-4.3V4.3M5 4.3V-1.5A3.5 3.5 0 0 0 1.5-5H-0.5M1.5-7.5L-1-5L1.5-2.5",
+	person: circlePath(0, -4.2, 3.6) + "M-6.8 8C-6.8 3.4-3.8 1.2 0 1.2S6.8 3.4 6.8 8",
+	diamond: "M0-7L7 0L0 7L-7 0Z",
+};
+
+// ---------- scene ----------
+const R = {};
+const TRACK_Y = 360, TOKEN_Y = 296;
+const ST = {
+	pickup: { x: 112, label: "Pick up" },
+	plan: { x: 288, label: "Plan review" },
+	impl: { x: 464, label: "Implement" },
+	code: { x: 640, label: "Code review" },
+	pr: { x: 816, label: "PR + CI" },
+	you: { x: 992, label: "Your approval" },
+	done: { x: 1168, label: "Merged" },
+};
+
+const defs = el("defs", {});
+const dots = el("pattern", { id: "dots", width: 24, height: 24, patternUnits: "userSpaceOnUse" }, defs);
+el("circle", { cx: 12, cy: 12, r: 1.1, fill: C.dots }, dots);
+el("rect", { width: W, height: H, fill: C.bg });
+el("rect", { width: W, height: H, fill: "url(#dots)" });
+
+// header
+{
+	const logo = el("g", { transform: "translate(40 24)" });
+	el("rect", { width: 34, height: 34, rx: 9, fill: C.raised, stroke: C.line }, logo);
+	el("path", Object.assign({ d: "M12.5 26V13a5.5 5.5 0 1 1 11 0v1.6" }, stroke("#C7D2FE", 2.6)), logo);
+	const name = txt(svg, 88, 48, "Shepherd", 23, { "font-weight": 700 });
+	txt(svg, 88 + name.getComputedTextLength() + 14, 48, "One ticket, all the way to main", 16, { fill: C.muted });
+}
+
+// beams sit under the panels so they appear to leave each panel's lower edge
+const beamLayer = el("g", {});
+function makeBeam(color) {
+	return el("line", Object.assign({ "stroke-dasharray": "5 7", opacity: 0 }, stroke(color, 2.2)), beamLayer);
+}
+R.beam = {
+	gemini: makeBeam(C.gemini), codex: makeBeam(C.codex), checks: makeBeam(C.checks), you: makeBeam(C.you),
+};
+
+const panel = (x, y, w, h) => el("rect", { x, y, width: w, height: h, rx: 14, fill: C.panel, stroke: C.line });
+const sectionLabel = (x, s) => txt(svg, x, 90, s, 11, { "font-weight": 700, fill: C.faint, class: "caps" });
+const PY = 100, PH = 106;
+
+// START: the command and the ticket's tracker state
+{
+	sectionLabel(40, "START");
+	panel(40, PY, 196, PH);
+	el("line", { x1: 40, x2: 236, y1: 153, y2: 153, stroke: C.line });
+	txt(svg, 56, 133, "›", 17, { fill: C.you, "font-weight": 700, class: "mono" });
+	R.cmd = txt(svg, 72, 132, "", 15, { class: "mono" });
+	const full = txt(svg, -999, -999, "/Shepherd ABC-123", 15, { class: "mono" });
+	R.cmdCharW = full.getComputedTextLength() / 17;
+	full.remove();
+	R.caret = el("rect", { x: 72, y: 119, width: 8, height: 17, rx: 1.5, fill: C.you }, svg);
+	el("path", Object.assign({ d: ICON.ticket, transform: "translate(66 180)" }, stroke(C.flow, 1.6)));
+	txt(svg, 84, 185, "ABC-123", 14, { class: "mono", "font-weight": 600 });
+	R.tracker = [["Todo", C.faint], ["Started", C.decider], ["In review", C.gemini], ["Done", C.pass]].map(([s, color]) => {
+		const g = el("g", { opacity: 0 });
+		const r = el("rect", { y: 169, height: 22, rx: 11, fill: color, "fill-opacity": 0.14, stroke: color, "stroke-opacity": 0.5 }, g);
+		const t = txt(g, 0, 184.5, s, 12, { fill: color, "font-weight": 600 });
+		const w = t.getComputedTextLength() + 20;
+		set(r, { x: 224 - w, width: w });
+		set(t, { x: 224 - w + 10 });
+		return g;
+	});
+}
+
+// REVIEWERS: the seats outside the author's family; the author's own family sits out
+{
+	sectionLabel(268, "REVIEWERS · OTHER MODEL FAMILIES");
+	panel(268, PY, 384, PH);
+	const seat = (x, color, name, family) => {
+		const g = el("g", {});
+		const box = el("rect", { x, y: 110, width: 116, height: 86, rx: 10, fill: C.raised, stroke: C.line, "stroke-width": 1.5 }, g);
+		el("circle", { cx: x + 17, cy: 131, r: 5, fill: color }, g);
+		txt(g, x + 29, 136, name, 15, { "font-weight": 700 });
+		txt(g, x + 12, 158, family, 12, { fill: C.muted, class: "mono" });
+		const status = txt(g, x + 12, 182, "", 12.5, { "font-weight": 600 });
+		return { g, box, status, cx: x + 58 };
+	};
+	R.gemini = seat(280, C.gemini, "Gemini", "google");
+	R.codex = seat(402, C.codex, "Codex", "openai");
+	R.claude = seat(524, C.agent, "Claude", "the author");
+	R.claude.status.textContent = "sits out";
+	set(R.claude.status, { fill: C.agent });
+	set(R.claude.g, { opacity: 0.5 });
+}
+
+// YOUR CHECKS: precheck runs beside the code review
+{
+	sectionLabel(684, "YOUR CHECKS");
+	R.checksBox = panel(684, PY, 192, PH);
+	R.rows = ["lint", "types", "tests"].map((name, i) => {
+		const y = 130 + i * 27;
+		const label = txt(svg, 704, y + 5, name, 14, { class: "mono", fill: C.muted });
+		const idle = el("circle", { cx: 852, cy: y, r: 5, fill: "none", stroke: C.faint, "stroke-width": 1.6 });
+		const spin = el("circle", Object.assign({ cx: 852, cy: y, r: 6, "stroke-dasharray": "13 40", opacity: 0 }, stroke(C.checks, 2.2)));
+		const ok = el("path", Object.assign({ d: ICON.check, transform: `translate(852 ${y}) scale(0.85)`, opacity: 0 }, stroke(C.pass, 2.6)));
+		return { label, idle, spin, ok, y };
+	});
+}
+
+// MERGE: the owner, off doing other work until the merge question
+{
+	sectionLabel(908, "MERGE · ONLY YOU");
+	R.youBox = panel(908, PY, 332, PH);
+	el("circle", { cx: 934, cy: 127, r: 14, fill: C.you, "fill-opacity": 0.18, stroke: C.you, "stroke-width": 1.5 });
+	el("path", Object.assign({ d: ICON.person, transform: "translate(934 128) scale(0.85)" }, stroke(C.you, 1.8)));
+	txt(svg, 956, 124, "You", 15, { "font-weight": 700 });
+	R.youStatus = txt(svg, 956, 141, "", 12, { fill: C.muted });
+	const bubble = (x, y, s, color, alignRight) => {
+		const g = el("g", { opacity: 0 });
+		const r = el("rect", { y, height: 22, rx: 11, fill: color, "fill-opacity": 0.14, stroke: color, "stroke-opacity": 0.65 }, g);
+		const t = txt(g, 0, y + 15, s, 12, { "font-weight": 600 });
+		const w = t.getComputedTextLength() + 22;
+		const x0 = alignRight ? x - w : x;
+		set(r, { x: x0, width: w });
+		set(t, { x: x0 + 11 });
+		return { g, ox: alignRight ? x : x0, oy: y + 11 };
+	};
+	R.ask = bubble(920, 150, "Merge 7c41e2a?", C.agent, false);
+	R.yes = bubble(1226, 177, "Yes, merge it.", C.you, true);
+}
+
+// decider: steps in after two failed rounds in a row at either review gate
+{
+	const dash = { "stroke-dasharray": "3 5", opacity: 0.45 };
+	const L = (ST.plan.x + ST.code.x) / 2 - 116, Rt = L + 232;
+	R.deciderLinks = [
+		el("path", Object.assign({ d: `M${ST.plan.x} 446V502H${L}` }, dash, stroke(C.decider, 1.6))),
+		el("path", Object.assign({ d: `M${ST.code.x} 446V502H${Rt}` }, dash, stroke(C.decider, 1.6))),
+	];
+	R.decider = el("g", { opacity: 0.6 });
+	R.deciderBox = el("rect", { x: L, y: 478, width: 232, height: 48, rx: 12, fill: C.panel, stroke: C.decider, "stroke-opacity": 0.4 }, R.decider);
+	el("path", Object.assign({ d: ICON.diamond, transform: `translate(${L + 24} 502)` }, stroke(C.decider, 1.8)), R.decider);
+	txt(R.decider, L + 44, 497, "Decider", 14.5, { "font-weight": 700 });
+	txt(R.decider, L + 44, 514, "after 2 failed rounds in a row", 12, { fill: C.muted });
+	R.miss = el("g", { opacity: 0 });
+	el("rect", { x: Rt - 72, y: 465, width: 84, height: 22, rx: 11, fill: C.bg, stroke: C.decider }, R.miss);
+	txt(R.miss, Rt - 30, 480, "miss 1 of 2", 11.5, { fill: C.decider, "font-weight": 700, "text-anchor": "middle" });
+}
+
+// track and stations
+el("line", Object.assign({ x1: ST.pickup.x, x2: ST.done.x, y1: TRACK_Y, y2: TRACK_Y }, stroke(C.line, 4)));
+R.progress = el("line", Object.assign({ x1: ST.pickup.x, x2: ST.pickup.x, y1: TRACK_Y, y2: TRACK_Y }, stroke(C.flow, 4)));
+
+const HEX = hexPath(24);
+function makeGate(key, idleColor, idleIcon) {
+	const g = el("g", { transform: `translate(${ST[key].x} ${TRACK_Y})` });
+	const pulse = el("path", Object.assign({ d: HEX, opacity: 0 }, stroke(C.flow, 2)), g);
+	const hex = el("path", { d: HEX, fill: C.bg, stroke: idleColor, "stroke-width": 3, "stroke-linejoin": "round" }, g);
+	const tint = el("path", { d: HEX, fill: C.pass, opacity: 0 }, g);
+	const idle = el("path", Object.assign({ d: idleIcon }, stroke(idleColor, 1.8)), g);
+	const cross = el("path", Object.assign({ d: ICON.cross, opacity: 0 }, stroke(C.fail, 2.6)), g);
+	const check = el("path", Object.assign({ d: ICON.check, opacity: 0 }, stroke(C.pass, 2.8)), g);
+	return { g, pulse, hex, tint, idle, cross, check };
+}
+function makeNode(key, r) {
+	const g = el("g", { transform: `translate(${ST[key].x} ${TRACK_Y})` });
+	const c = el("circle", { r, fill: C.bg, stroke: C.line, "stroke-width": 3 }, g);
+	return { g, c };
+}
+R.nodes = { pickup: makeNode("pickup", 9), impl: makeNode("impl", 9), pr: makeNode("pr", 9) };
+R.gates = {
+	plan: makeGate("plan", C.line, circlePath(0, 0, 4)),
+	code: makeGate("code", C.line, circlePath(0, 0, 4)),
+	you: makeGate("you", C.you, ICON.person),
+};
+set(R.gates.you.idle, { transform: "scale(0.8)", "stroke-opacity": 0.8 });
+set(R.gates.you.hex, { "stroke-opacity": 0.55 });
+R.done = makeNode("done", 13);
+R.doneCheck = el("path", Object.assign({ d: ICON.check, opacity: 0 }, stroke(C.bg, 3)), R.done.g);
+R.burst = el("g", { transform: `translate(${ST.done.x} ${TRACK_Y})`, opacity: 0 });
+R.rays = [...Array(8)].map(() => el("line", stroke(C.pass, 2.4), R.burst));
+
+R.labels = {};
+R.stamps = {};
+for (const key in ST) {
+	R.labels[key] = txt(svg, ST[key].x, 410, ST[key].label, 15.5, { "font-weight": 600, "text-anchor": "middle", fill: C.muted });
+}
+const stamp = (key, s, color) => {
+	R.stamps[key] = txt(svg, ST[key].x, 433, s, 12.5, { class: "mono", "text-anchor": "middle", fill: color, opacity: 0 });
+};
+stamp("pickup", "worktree + plan", C.muted);
+stamp("plan", "✓ 39/40 · 38/40", C.pass);
+stamp("impl", "+42 −7 · 3 files", C.muted);
+stamp("code", "✓ tree 3f9a1c2", C.pass);
+stamp("you", "✓ 7c41e2a, by you", C.pass);
+stamp("done", "ABC-123 · done", C.muted);
+// CI: three hosted checks under the PR station
+{
+	R.ci = el("g", { opacity: 0 });
+	const cx = ST.pr.x;
+	txt(R.ci, cx - 44, 433, "CI", 12.5, { class: "mono", fill: C.muted });
+	R.ciDots = [cx - 20, cx - 5, cx + 10].map((x) => ({
+		ring: el("circle", Object.assign({ cx: x, cy: 429, r: 5, "stroke-dasharray": "11 40" }, stroke(C.decider, 2)), R.ci),
+		dot: el("circle", { cx: x, cy: 429, r: 5, fill: C.pass, opacity: 0 }, R.ci),
+	}));
+	R.ciText = txt(R.ci, cx + 22, 433, "green", 12.5, { class: "mono", fill: C.pass, opacity: 0 });
+}
+
+// receipts flying from the gates into the pull request
+R.receipts = [ST.plan.x, ST.code.x].map((x0) => ({
+	x0, dots: [0, 1, 2].map((i) => el("circle", { r: 4.5 - i * 1.2, fill: C.pass, opacity: 0 })),
+}));
+
+// the token: your agent carrying the work from stage to stage
+{
+	R.tok = el("g", {});
+	R.tokCard = el("rect", { x: -88, y: -30, width: 176, height: 60, rx: 12, fill: C.raised, stroke: C.agent, "stroke-width": 1.6 }, R.tok);
+	R.tokPointer = el("path", { d: "M-7 30.5L0 38L7 30.5Z", fill: C.agent }, R.tok);
+	txt(R.tok, -32, -11, "CLAUDE CODE", 10, { fill: C.agent, "font-weight": 700, class: "caps" });
+	const variant = (color, icon, title, sub) => {
+		const g = el("g", { opacity: 0 }, R.tok);
+		el("rect", { x: -78, y: -18, width: 36, height: 36, rx: 9, fill: color, "fill-opacity": 0.16 }, g);
+		el("path", Object.assign({ d: icon, transform: "translate(-60 0)" }, stroke(color, 1.8)), g);
+		const tt = txt(g, -32, 7, title, 15, { "font-weight": 700, class: "mono" });
+		const st = txt(g, -32, 22, sub, 11.5, { fill: C.muted });
+		return { g, tt, st };
+	};
+	R.variants = [
+		variant(C.flow, ICON.ticket, "ABC-123", "Fix login redirect"),
+		variant(C.flow, ICON.doc, "plan.md", "approach + proof"),
+		variant(C.agent, ICON.code, "", "writing…"),
+		variant(C.pass, ICON.pr, "PR #128", "receipts attached"),
+		variant(C.pass, ICON.check, "Merged", "into main"),
+	];
+	const code = R.variants[2].tt;
+	R.plus = el("tspan", { fill: C.pass }, code);
+	R.minus = el("tspan", { fill: C.fail, dx: 7 }, code);
+	R.fixPill = el("g", { opacity: 0 });
+	el("rect", { x: -64, y: -12, width: 128, height: 24, rx: 12, fill: C.bg, stroke: C.agent }, R.fixPill);
+	txt(R.fixPill, 0, 4.5, "↺ fixing the plan", 12, { fill: C.agent, "font-weight": 700, "text-anchor": "middle" });
+}
+
+// caption bar
+{
+	el("rect", { x: 40, y: 584, width: 1200, height: 96, rx: 16, fill: C.panel, stroke: C.line });
+	el("circle", { cx: 92, cy: 632, r: 24, fill: C.raised, stroke: C.flow, "stroke-opacity": 0.6, "stroke-width": 1.5 });
+	R.capNum = txt(svg, 92, 639, "", 19, { "font-weight": 700, "text-anchor": "middle", fill: C.flow });
+	R.capTitle = txt(svg, 134, 625, "", 21, { "font-weight": 700 });
+	R.capDesc = txt(svg, 134, 654, "", 17, { fill: C.muted });
+}
+
+// status: autonomous, then waiting for you, then merged
+function makeStatus(label, color, icon) {
+	const g = el("g", { opacity: 0 });
+	const r = el("rect", { y: 25, height: 34, rx: 17, fill: C.panel, stroke: color, "stroke-opacity": 0.5 }, g);
+	const t = txt(g, 0, 47, label, 14, { "font-weight": 600, fill: color });
+	const w = t.getComputedTextLength() + 48;
+	const x0 = 1240 - w;
+	set(r, { x: x0, width: w });
+	set(t, { x: x0 + 34 });
+	let halo = null;
+	if (icon === "check") {
+		el("path", Object.assign({ d: ICON.check, transform: `translate(${x0 + 19} 42) scale(0.8)` }, stroke(color, 2.6)), g);
+	} else {
+		halo = el("circle", Object.assign({ cx: x0 + 19, cy: 42, r: 4.5 }, stroke(color, 2)), g);
+		el("circle", { cx: x0 + 19, cy: 42, r: 4.5, fill: color }, g);
+	}
+	return { g, halo };
+}
+R.status = [
+	makeStatus("Running on its own", C.pass),
+	makeStatus("Waiting for you", C.you),
+	makeStatus("Merged · ticket closed", C.pass, "check"),
+];
+
+R.veil = el("rect", { width: W, height: H, fill: C.bg, opacity: 1 });
+
+// ---------- state at time t ----------
+const MOVES = [
+	[TL.mv1, "pickup", "plan"], [TL.mv2, "plan", "impl"], [TL.mv3, "impl", "code"],
+	[TL.mv4, "code", "pr"], [TL.mv5, "pr", "you"], [TL.mv6, "you", "done"],
+];
+const arrive = (key) => (key === "pickup" ? TL.enter : MOVES.find((m) => m[2] === key)[0] + MOVE);
+function tokenX(t) {
+	let x = ST.pickup.x;
+	for (const [a, from, to] of MOVES) if (t >= a) x = lerp(ST[from].x, ST[to].x, p(t, a, MOVE, E.inOut));
+	return x - 34 * bump(t, TL.fix, TL.fixEnd - TL.fix);
+}
+
+function scoreState(t, a, final, active) {
+	const k = p(t, a, 0.45);
+	const done = t >= a + 0.45;
+	const ok = final >= 38;
+	return [Math.round(lerp(final - 9, final, k)) + "/40" + (done ? (ok ? " ✓" : " ✗") : ""), done ? (ok ? C.pass : C.fail) : C.text, active];
+}
+function reviewer(t, r1, r2, diffAt) {
+	if (t < TL.r1) return ["standing by", C.faint, false];
+	if (t < TL.r1Score) return ["reading…", C.text, true];
+	if (t < TL.r2) return scoreState(t, TL.r1Score, r1, t < TL.r1End);
+	if (t < TL.r2Score) return ["reading…", C.text, true];
+	if (t < TL.mv2 + 0.3) return scoreState(t, TL.r2Score, r2, t < TL.r2End);
+	if (t < TL.cr) return ["plan ✓", C.pass, false];
+	if (t < diffAt) return ["reading…", C.text, true];
+	if (t < TL.mv4 + 0.4) return ["diff ✓", C.pass, t < diffAt + 0.2];
+	return ["plan ✓  diff ✓", C.pass, false];
+}
+
+function capField(t, idx) {
+	let i = 0;
+	while (i + 1 < CAPS.length && t >= CAPS[i + 1][0]) i++;
+	const val = CAPS[i][idx];
+	let a = i, b = i + 1;
+	while (a > 0 && CAPS[a - 1][idx] === val) a--;
+	while (b < CAPS.length && CAPS[b][idx] === val) b++;
+	const start = a === 0 ? -9 : CAPS[a][0];
+	const end = b >= CAPS.length ? 1e9 : CAPS[b][0];
+	return { val, op: Math.min(p(t, start, 0.3), 1 - p(t, end - 0.18, 0.18, E.lin)), dy: (1 - p(t, start, 0.35)) * 6 };
+}
+
+function beam(line, x1, x2, op, t) {
+	set(line, { x1, y1: PY + PH, x2, y2: TOKEN_Y - 30, opacity: op, "stroke-dashoffset": (-t * 42).toFixed(1) });
+}
+
+function gate(G, t, review, fail, pass, ring) {
+	const rv = Math.max(...review.map(([a, b]) => win(t, a, b, 0.15)));
+	const fl = fail ? win(t, fail[0], fail[1], 0.15) : 0;
+	const ps = p(t, pass, 0.3);
+	const k = ((t % 1.1) + 1.1) % 1.1 / 1.1;
+	set(G.pulse, { stroke: ring, opacity: (rv * (1 - k) * 0.7).toFixed(3), transform: `scale(${1 + 0.5 * k})` });
+	const base = G === R.gates.you ? C.you : C.line;
+	let s = mix(base, ring, rv);
+	if (fl) s = mix(s, C.fail, fl);
+	if (ps) s = mix(s, C.pass, ps);
+	set(G.hex, { stroke: s, "stroke-opacity": G === R.gates.you ? lerp(0.55, 1, Math.max(rv, ps)) : 1 });
+	set(G.tint, { fill: fl > ps ? C.fail : C.pass, opacity: (Math.max(fl, ps) * 0.2).toFixed(3) });
+	set(G.idle, { opacity: (1 - Math.max(fl, ps)).toFixed(3) });
+	set(G.cross, { opacity: fl.toFixed(3) });
+	set(G.check, { opacity: ps.toFixed(3), transform: `scale(${lerp(0.6, 1, p(t, pass, 0.35, E.back))})` });
+}
+
+function render(t) {
+	set(R.veil, { opacity: Math.max(1 - p(t, 0, 0.45, E.lin), p(t, TL.fade, DUR - TL.fade, E.lin)).toFixed(3) });
+
+	// command and tracker
+	const chars = Math.round(17 * p(t, TL.typeA, TL.typeB - TL.typeA, E.lin));
+	R.cmd.textContent = "/Shepherd ABC-123".slice(0, chars);
+	set(R.cmd, { fill: t < TL.enter ? C.text : C.muted });
+	const blink = Math.floor(t / 0.45) % 2 === 0 || (t > TL.typeA && t < TL.typeB);
+	set(R.caret, { x: 72 + chars * R.cmdCharW + 1, opacity: t < TL.enter && blink ? 0.9 : 0 });
+	const tr = [0, TL.started, TL.inReview, TL.merged + 0.1, 1e9];
+	R.tracker.forEach((g, i) => set(g, { opacity: win(t, i ? tr[i] : -9, tr[i + 1], 0.25).toFixed(3) }));
+
+	// reviewers
+	for (const [seat, r1, r2, diffAt] of [[R.gemini, 39, 39, TL.gem], [R.codex, 35, 38, TL.cod]]) {
+		const [s, color, active] = reviewer(t, r1, r2, diffAt);
+		seat.status.textContent = s;
+		set(seat.status, { fill: color });
+		set(seat.box, { stroke: active ? (seat === R.gemini ? C.gemini : C.codex) : C.line, "stroke-opacity": active ? 0.9 : 1 });
+	}
+
+	// beams converge on the token while it is under review
+	const x = tokenX(t);
+	const planWin = Math.max(win(t, TL.r1, TL.r1End), win(t, TL.r2, TL.r2End));
+	beam(R.beam.gemini, R.gemini.cx, x, Math.max(planWin, win(t, TL.cr, TL.gem + 0.2)), t);
+	beam(R.beam.codex, R.codex.cx, x, Math.max(planWin, win(t, TL.cr, TL.cod + 0.2)), t);
+	beam(R.beam.checks, 780, x, win(t, TL.cr, TL.tests + 0.2), t);
+	beam(R.beam.you, ST.you.x, x, win(t, TL.yes, TL.approved + 0.35), t);
+
+	// precheck rows
+	const checksOn = win(t, TL.cr, TL.tests + 0.25);
+	set(R.checksBox, { stroke: mix(C.line, C.checks, checksOn * 0.8) });
+	[TL.lint, TL.types, TL.tests].forEach((doneAt, i) => {
+		const row = R.rows[i];
+		const running = t >= TL.cr && t < doneAt;
+		const ok = p(t, doneAt, 0.25);
+		set(row.idle, { opacity: t < TL.cr ? 1 : 0 });
+		set(row.spin, { opacity: running ? 1 : 0, transform: `rotate(${(t * 400) % 360} 852 ${row.y})` });
+		set(row.ok, { opacity: ok.toFixed(3) });
+		set(row.label, { fill: t >= TL.cr ? C.text : C.muted });
+	});
+
+	// the owner
+	R.youStatus.textContent = t < TL.enter ? "at the keyboard" : t < TL.waiting ? "off doing other work" : t < TL.approved ? "needed now" : "approved ✓";
+	set(R.youStatus, { fill: t < TL.waiting ? C.muted : t < TL.approved ? C.you : C.pass });
+	set(R.youBox, { stroke: mix(C.line, C.you, win(t, TL.waiting, TL.approved + 0.4, 0.3) * 0.85) });
+	for (const [b, at] of [[R.ask, TL.ask], [R.yes, TL.yes]]) {
+		const s = lerp(0.85, 1, p(t, at, 0.35, E.back));
+		set(b.g, { opacity: p(t, at, 0.2).toFixed(3), transform: `translate(${b.ox} ${b.oy}) scale(${s}) translate(${-b.ox} ${-b.oy})` });
+	}
+
+	// decider: wakes a little at the first miss, which round 2 then clears
+	const miss = win(t, TL.r1End + 0.1, TL.r2End + 0.3, 0.25);
+	set(R.miss, { opacity: miss.toFixed(3) });
+	set(R.decider, { opacity: lerp(0.6, 1, miss).toFixed(3) });
+	set(R.deciderBox, { "stroke-opacity": lerp(0.4, 0.9, miss).toFixed(3) });
+	set(R.deciderLinks[0], { opacity: lerp(0.45, 0.9, miss).toFixed(3) });
+
+	// track
+	const merged = p(t, TL.merged, 0.5);
+	set(R.progress, { x2: t < TL.enter ? ST.pickup.x : x, stroke: mix(C.flow, C.pass, merged), opacity: p(t, TL.enter, 0.3).toFixed(3) });
+	for (const key of ["pickup", "impl", "pr"]) {
+		const on = p(t, arrive(key) - 0.05, 0.3);
+		set(R.nodes[key].c, { fill: mix(C.bg, C.flow, on), stroke: mix(C.line, C.flow, on) });
+	}
+	gate(R.gates.plan, t, [[TL.r1, TL.r1End], [TL.r2, TL.r2End]], [TL.r1End, TL.r2], TL.r2End, C.flow);
+	gate(R.gates.code, t, [[TL.cr, TL.crEnd]], null, TL.crEnd, C.flow);
+	gate(R.gates.you, t, [[TL.waiting, TL.approved]], null, TL.approved, C.you);
+	set(R.done.c, { fill: mix(C.bg, C.pass, merged), stroke: mix(C.line, C.pass, merged) });
+	set(R.doneCheck, { opacity: merged.toFixed(3) });
+	const bk = p(t, TL.merged, 0.7);
+	set(R.burst, { opacity: (bk > 0 && bk < 1 ? 1 - bk : 0).toFixed(3) });
+	R.rays.forEach((ray, i) => {
+		const a = (Math.PI / 4) * i + Math.PI / 8;
+		const r1 = lerp(18, 30, bk), r2 = lerp(22, 42, bk);
+		set(ray, { x1: Math.cos(a) * r1, y1: Math.sin(a) * r1, x2: Math.cos(a) * r2, y2: Math.sin(a) * r2 });
+	});
+	for (const key in ST) {
+		set(R.labels[key], { fill: t >= arrive(key) ? C.text : C.muted });
+	}
+	const stampAt = { pickup: TL.pickStamp, plan: TL.r2End, impl: TL.implB, code: TL.crEnd, you: TL.approved, done: TL.merged + 0.2 };
+	for (const key in stampAt) set(R.stamps[key], { opacity: p(t, stampAt[key], 0.35).toFixed(3) });
+	set(R.ci, { opacity: p(t, TL.ciA, 0.25).toFixed(3) });
+	[TL.ci1, TL.ci2, TL.ci3].forEach((at, i) => {
+		const ok = p(t, at, 0.2);
+		set(R.ciDots[i].ring, { opacity: (1 - ok).toFixed(3), transform: `rotate(${(t * 360) % 360} ${ST.pr.x - 20 + i * 15} 429)` });
+		set(R.ciDots[i].dot, { opacity: ok.toFixed(3) });
+	});
+	set(R.ciText, { opacity: p(t, TL.ci3 + 0.1, 0.25).toFixed(3) });
+
+	// receipts arc from each review gate into the PR
+	R.receipts.forEach((rc, i) => {
+		rc.dots.forEach((d, j) => {
+			const a = TL.receipts + i * 0.12 + j * 0.04;
+			const k = p(t, a, 0.55, E.inOut);
+			const x0 = rc.x0, y0 = 425, x1 = ST.pr.x, y1 = TOKEN_Y - 26;
+			const cx = (x0 + x1) / 2, cy = 214;
+			const bx = (1 - k) * (1 - k) * x0 + 2 * (1 - k) * k * cx + k * k * x1;
+			const by = (1 - k) * (1 - k) * y0 + 2 * (1 - k) * k * cy + k * k * y1;
+			set(d, { cx: bx.toFixed(1), cy: by.toFixed(1), opacity: (t > a && k < 1 ? 1 - j * 0.3 : 0).toFixed(3) });
+		});
+	});
+
+	// token
+	const morphs = [TL.enter, TL.toPlan, TL.toCode, TL.toPR, TL.toDone];
+	let pop = 0;
+	for (const m of morphs.slice(1)) pop = Math.max(pop, bump(t, m - 0.05, 0.35));
+	pop = Math.max(pop, bump(t, TL.receipts + 0.5, 0.3) * 0.7);
+	const scale = lerp(0.85, 1, p(t, TL.enter, 0.45, E.back)) * (1 + 0.06 * pop);
+	set(R.tok, { transform: `translate(${x.toFixed(2)} ${TOKEN_Y}) scale(${scale.toFixed(4)})`, opacity: p(t, TL.enter, 0.25).toFixed(3) });
+	set(R.tokCard, { stroke: mix(C.agent, C.pass, merged) });
+	set(R.tokPointer, { fill: mix(C.agent, C.pass, merged) });
+	R.variants.forEach((v, i) => {
+		const fin = i === 0 ? 1 : p(t, morphs[i], 0.22);
+		const fout = i === morphs.length - 1 ? 0 : p(t, morphs[i + 1] - 0.12, 0.12, E.lin);
+		set(v.g, { opacity: Math.min(fin, 1 - fout).toFixed(3), transform: `translate(0 ${((1 - fin) * 6).toFixed(2)})` });
+	});
+	const written = p(t, TL.implA, TL.implB - TL.implA, E.inOut);
+	R.plus.textContent = "+" + Math.round(42 * written);
+	R.minus.textContent = "−" + Math.round(7 * written);
+	R.variants[2].st.textContent = t < TL.implB ? "writing…" : t < arrive("code") ? "3 files" : "tree 3f9a1c2";
+	const fixOn = win(t, TL.fix, TL.fixEnd + 0.1, 0.2);
+	set(R.fixPill, { opacity: fixOn.toFixed(3), transform: `translate(${x.toFixed(2)} ${TOKEN_Y - 50})` });
+
+	// caption
+	const num = capField(t, 1), title = capField(t, 2), desc = capField(t, 3);
+	R.capNum.textContent = num.val;
+	set(R.capNum, { opacity: num.op.toFixed(3), fill: num.val === "✓" ? C.pass : C.flow });
+	R.capTitle.textContent = title.val;
+	set(R.capTitle, { opacity: title.op.toFixed(3), transform: `translate(0 ${title.dy.toFixed(2)})` });
+	R.capDesc.textContent = desc.val;
+	set(R.capDesc, { opacity: desc.op.toFixed(3), transform: `translate(0 ${desc.dy.toFixed(2)})` });
+
+	// status pill
+	// after your approval Shepherd is on its own again: it merges, then closes the ticket
+	const shown = [
+		Math.max(win(t, TL.enter, TL.waiting, 0.25), win(t, TL.approved, TL.merged, 0.25)),
+		win(t, TL.waiting, TL.approved, 0.25),
+		p(t, TL.merged, 0.25),
+	];
+	R.status.forEach((s, i) => {
+		set(s.g, { opacity: shown[i].toFixed(3) });
+		if (s.halo) {
+			const k = (t % 1.2) / 1.2;
+			set(s.halo, { r: lerp(4.5, 11, k).toFixed(2), opacity: (0.7 * (1 - k)).toFixed(3) });
+		}
+	});
+}
+
+// ---------- playback ----------
+window.__render = render;
+window.__DUR = DUR;
+const fixed = query.has("t") ? parseFloat(query.get("t")) : null;
+if (CAPTURE || fixed !== null) {
+	render(fixed ?? 0);
+} else {
+	let origin = performance.now(), paused = null;
+	const now = () => (paused !== null ? paused : ((performance.now() - origin) / 1000) % DUR);
+	const seek = (t) => { const v = ((t % DUR) + DUR) % DUR; if (paused !== null) paused = v; else origin = performance.now() - v * 1000; };
+	addEventListener("keydown", (e) => {
+		if (e.code === "Space") {
+			if (paused === null) paused = now();
+			else { origin = performance.now() - paused * 1000; paused = null; }
+			e.preventDefault();
+		}
+		if (e.code === "ArrowRight") seek(now() + 0.5);
+		if (e.code === "ArrowLeft") seek(now() - 0.5);
+	});
+	const loop = () => { render(now()); requestAnimationFrame(loop); };
+	requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
