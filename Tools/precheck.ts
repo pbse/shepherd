@@ -9,6 +9,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
+import { githubEnv, githubTargets } from "./github.ts";
 import { HOME, ignoreTmp, loadConfig } from "./config.ts";
 import { cleanStart, failingFiles, matcher, riskOrder } from "./roster.ts";
 
@@ -27,6 +28,10 @@ function git(...args: string[]): string {
 
 // Bun would load .env into this process, and the steps would see values CI never sets.
 if (process.versions.bun && !process.execArgv.includes("--no-env-file")) refuse("run it through bin/shepherd (or as `bun --no-env-file .../precheck.ts`), as CI loads no .env");
+const args = process.argv.slice(2);
+const full = args.length === 1 && args[0] === "--full";
+const replay = args[0] === "--replay" && args.length > 1 && args.slice(1).every(path => !path.startsWith("--"));
+if (args.length && !full && !replay) refuse("usage: shepherd precheck [--full | --replay FILE...]");
 process.chdir(git("rev-parse", "--show-toplevel"));
 const loaded = (() => {
 	try {
@@ -53,8 +58,8 @@ const testCommand = (files: string[], report = "") =>
 	fill(tests?.run ?? "", { files: files.map(quote).join(" "), report: report && quote(report), workers: String(workers) });
 
 // --replay <files>: the base side of the pre-existing rule, those files alone in this same environment.
-if (process.argv.includes("--replay")) {
-	const files = process.argv.slice(process.argv.indexOf("--replay") + 1);
+if (replay) {
+	const files = args.slice(1);
 	if (!tests) refuse("--replay needs the precheck.tests setting");
 	if (!files.length) refuse("--replay needs the failing test files; with none, the whole suite would run");
 	process.exit(spawnSync("sh", ["-c", testCommand(files)], { env, stdio: "inherit" }).status ?? 1);
@@ -73,13 +78,14 @@ try {
 } catch {}
 const gh = (...args: string[]) =>
 	new Promise<string | undefined>((done) => {
-		const child = spawn("gh", args, { stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
+		const child = spawn("gh", args, { env: githubEnv(historyRepo || undefined), stdio: ["ignore", "pipe", "ignore"], timeout: 60_000 });
 		let out = "";
 		child.stdout.on("data", (chunk) => (out += chunk));
 		child.on("close", (code) => done(code === 0 ? out : undefined));
 		child.on("error", () => done(undefined));
 	});
 const history = tests?.history;
+const historyRepo = history && githubTargets(loaded.config).repository;
 async function readRun({ databaseId: id, createdAt: at }: { databaseId: number; createdAt: string }) {
 	const jobs: { id: number; name: string; conclusion: string }[] | undefined = JSON.parse(
 		(await gh("api", `repos/{owner}/{repo}/actions/runs/${id}/jobs?per_page=100`)) ?? "{}",
@@ -89,7 +95,7 @@ async function readRun({ databaseId: id, createdAt: at }: { databaseId: number; 
 	// A failed read is retried by the next run, never cached as a run with no failing file.
 	if (jobs && !logs.includes(undefined)) failures[id] = { at, files: failingFiles(logs.join("\n")) };
 }
-if (history)
+if (history && historyRepo)
 	void (async () => {
 		const args = ["--workflow", history.workflow, "--status", "failure", "--created", `>=${SINCE.slice(0, 10)}`, "--limit", "1000", "--json", "databaseId,createdAt"];
 		const listed: { databaseId: number; createdAt: string }[] | null = JSON.parse((await gh("run", "list", ...args)) ?? "null");
@@ -118,7 +124,7 @@ const prior: any[] = (existsSync(join(shepherd, "receipts.jsonl")) ? readFileSyn
 // A rerun on this fork point starts from its last clean run (chained to a clean full run) whose tree still exists, and
 // checks only the change since (SKILL.md stage 4): the candidate is parented on that tree, so a command that selects by
 // {base}...{candidate} reads just the delta.
-const startRun = prior.filter((r) => cleanStart(r, prior)).at(-1);
+const startRun = full ? undefined : prior.filter((r) => cleanStart(r, prior)).at(-1);
 // The scratch commits below are never pushed, and must not need a git identity this machine may not have.
 const IDENT = ["-c", "user.name=Shepherd", "-c", "user.email=shepherd@localhost"];
 const from =
@@ -231,8 +237,8 @@ function readFailures(slices: { report: string; log: string }[]) {
 
 if (tests) {
 	const failedSlices: { report: string; log: string }[] = [];
-	const listed = tests.select ? await run("unit tests", fill(tests.select, refs), true) : undefined;
-	if (!tests.select) {
+	const listed = !full && tests.select ? await run("unit tests", fill(tests.select, refs), true) : undefined;
+	if (full || !tests.select) {
 		// No selector: the whole suite, once.
 		const report = join(shepherd, `precheck-${start}-0.json`);
 		await run("unit tests", testCommand([], report));
@@ -311,5 +317,5 @@ console.log(
 	`precheck: tree ${tree.slice(0, 10)}, ${settings.ciOnly ? "CI only" : `${ran - red.length}/${ran} ok`}, red: ${red.join("; ") || "none"}, ` +
 		`skipped: ${skipped.join("; ") || "none"}, ${Math.round((Date.now() - start) / 1000)}s`,
 );
-receipt({ ran, red, failed, unattributed, log: existsSync(unitLog) ? unitLog : null, skipped, since: from ? startRun.start : undefined });
+receipt({ full, ran, red, failed, unattributed, log: existsSync(unitLog) ? unitLog : null, skipped, since: from ? startRun.start : undefined });
 process.exit(red.length ? 1 : 0);

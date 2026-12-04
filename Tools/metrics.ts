@@ -5,13 +5,17 @@
 // its first `CI` run created after the PR opened (a rerun overwrites a run's conclusion, so attempt 1 is read).
 
 import { spawnSync } from "node:child_process";
+import { githubEnv, githubTargets } from "./github.ts";
 import { loadConfig } from "./config.ts";
 import { median, summarize } from "./roster.ts";
 
-const sh = (cmd: string, args: string[]) => spawnSync(cmd, args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+let hostEnv: NodeJS.ProcessEnv | undefined;
+const sh = (cmd: string, args: string[]) => spawnSync(cmd, args, { env: hostEnv, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 process.chdir(sh("git", ["rev-parse", "--show-toplevel"]).stdout.trim());
-const { precheck } = loadConfig().config;
-const REPO = sh("gh", ["repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]).stdout.trim();
+const config = loadConfig().config;
+const { precheck } = config;
+hostEnv = githubEnv(githubTargets(config).repository);
+const REPO = hostEnv.GH_REPO!.split("/").slice(-2).join("/");
 if (!REPO) throw new Error("gh could not name this repository; run it inside one, signed in");
 const DAY = 86_400_000;
 // The CI workflow and its test jobs (settings: precheck.tests.history), and the CI steps precheck also runs: a precheck
@@ -151,7 +155,7 @@ const LINKS = /\[[^\]]*\]\(\s*<?([^\s)>]+)>?(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))
 const URLS = /https?:\/\/[^\s<>()"'\]|]+/g;
 const isPr = (raw: string, n: number) => {
 	const url = raw.replace(/[.,;:!?]+$/, "");
-	return URL.canParse(url) && new URL(url).host === "github.com" && new RegExp(`^/${REPO}/pull/${n}(/|$)`, "i").test(new URL(url).pathname);
+	return URL.canParse(url) && new URL(url).host === hostEnv?.GH_HOST && new RegExp(`^/${REPO}/pull/${n}(/|$)`, "i").test(new URL(url).pathname);
 };
 function cites(q: (typeof merged)[number], n: number): boolean {
 	const text = `${q.title}\n${q.body}`;

@@ -2,6 +2,8 @@
 // version of each model, the model check, attempt outcomes and the Seats record line. Pure, so gate.ts, precheck.ts,
 // metrics.ts and roster.test.ts share it.
 
+import { repoName } from "./github.ts";
+
 export type Stage = "plan" | "diff";
 export const hookStages = ["pickup", "plan", "implement", "diff", "ci", "merge"] as const;
 export type HookStage = (typeof hookStages)[number];
@@ -19,6 +21,7 @@ type StageSeats = { count: number; order?: string[]; seats: Record<string, Seat>
 // Who decides after failed rounds: "owner", a TypeSafe model (jev-...), an OpenAI Decisions model (gpt-...), or a command.
 export type Decider = string | { command: string[] };
 export type Settings = {
+	github?: { repository?: string; issueRepository?: string; pushRemote?: string };
 	base: string;
 	remote: string;
 	plansDir: string;
@@ -102,8 +105,12 @@ export function loadSettings(...layers: unknown[]): Settings {
 	const stages = (v: any) => whole(v) || (isObject(v) && whole(v.plan) && whole(v.diff) && Object.keys(v).length === 2);
 	check(s, "(top)", {
 		base: text, remote: [(v) => typeof v === "string", 'a remote name, or "" for a local base branch'], plansDir: text, tmpDir: text, rules: texts,
-		hooks: any, authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
+		"github?": any, hooks: any, authors: any, plan: any, diff: any, decision: any, simplify: any, tracker: any, workspace: any, precheck: any, testFiles: texts, generated: any, merge: any,
 	});
+	if (s.github !== undefined) {
+		const repo: Field = [repoName, "owner/repo or host/owner/repo"];
+		check(s.github, "github", { "repository?": repo, "issueRepository?": repo, "pushRemote?": text });
+	}
 	const skillPath = (p: string) => {
 		const path = p.replace(/^~\/\.(?:agents|claude|codex)\/skills\//, "");
 		return path.endsWith("/SKILL.md") && path.split("/").every(part =>
@@ -313,15 +320,24 @@ export function checksVerdict(checks: { name: string; bucket: string }[]): strin
 	if (failed.length) return `failed: ${failed.join(", ")}`;
 	return pending.length ? `still running: ${pending.join(", ")}` : undefined;
 }
-// A review's "Could not verify" list: from a line that starts with it, as a heading or inline, to a blank line after
-// content, a SCORES, BLOCKING or VERDICT line, or a heading. A list of only "none" is nothing.
+// A missing required input is an incomplete review for either verdict.
+export function reviewAccess(text: string, stage: string, verdict = "PASS"): string | undefined {
+	const entries = text.split("\n").filter(line => /^Reviewed input:/i.test(line.trim()));
+	if (entries.length !== 1 || entries[0].trim().toLowerCase() !== "reviewed input: " + stage)
+		return `Read the required ${stage} and write "Reviewed input: ${stage}". If you cannot read it, report "Reviewed input: unavailable".`;
+	const limit = unverifiedOf(text);
+	if (verdict === "PASS" && limit && !/^optional:\s+\S/i.test(limit))
+		return "The reviewer reported an unverified input. Inspect the required material; label only a genuinely optional limitation as optional.";
+}
+
+// Read the limitations section up to the next result field. A list of only "none" is empty.
 export function unverifiedOf(text: string): string | undefined {
 	const lines = text.split("\n");
 	const at = lines.findIndex((l) => /^[#>*_`\s-]*(?:\d+[.)]\s*)?could not verify\b[^:]*:/i.test(l));
 	if (at < 0) return undefined;
 	const list = [lines[at].replace(/^[^:]*:[*_`]*\s*/, "")];
 	for (const l of lines.slice(at + 1)) {
-		if (/^[*`\s]*(?:SCORES|BLOCKING|VERDICT):/.test(l) || /^#/.test(l)) break;
+		if (/^[*`\s]*(?:Reviewed input|SCORES|BLOCKING|VERDICT):/.test(l) || /^#/.test(l)) break;
 		if (l.trim()) list.push(l);
 		else if (list.join("").trim()) break;
 	}
@@ -429,7 +445,7 @@ export function reviewerName(seat: { seat: string; model?: string; attempts?: { 
 export function seatEntries(receipts: any[]): SeatEntry[] {
 	const entries: SeatEntry[] = [];
 	for (const r of receipts.filter((r) => r.kind === "gate"))
-		for (const a of r.seats.flatMap((s: any) => (s.attempts ?? []).map((a: any) => ({ seat: s.seat, ...a })))) {
+		for (const a of r.seats.flatMap((s: any) => (s.attempts ?? []).filter((a: any) => !a.reusedFrom).map((a: any) => ({ seat: s.seat, ...a })))) {
 			const [shown = "", ...rest] = String(a.model ?? "").split(" ");
 			const effort = a.effort ?? rest.at(-1) ?? "?";
 			const timer = a.timedOut ?? /ceiling/.test(a.why ?? "");

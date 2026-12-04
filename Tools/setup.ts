@@ -8,7 +8,8 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { parseArgs } from "node:util";
 import { decisionKey, decisionKeyName } from "./cap-decision.ts";
-import { HOME, loadConfig, readKey, SKILL_DIR } from "./config.ts";
+import { githubEnv, githubTargets } from "./github.ts";
+import { HOME, loadConfig, preferredAuthor, readKey, SKILL_DIR } from "./config.ts";
 import { expectedSeats, loadSettings, type Settings } from "./roster.ts";
 
 const has = (command: string) => !!command && spawnSync("sh", ["-c", 'command -v "$0"', command], { stdio: "ignore" }).status === 0;
@@ -20,8 +21,10 @@ const ponytail = () => existsSync(join(homedir(), ".claude/plugins/cache/ponytai
 const defaults = (): Settings => loadSettings(JSON.parse(readFileSync(join(SKILL_DIR, "shepherd.defaults.json"), "utf8")));
 const [verb, ...rest] = process.argv.slice(2);
 
-function githubIssues() {
-	const view = spawnSync("gh", ["repo", "view", "--json", "hasIssuesEnabled", "--jq", ".hasIssuesEnabled"], { encoding: "utf8", timeout: 10_000 });
+function githubIssues(config: Settings) {
+	const repo = githubTargets(config).issueRepository;
+	if (!repo) return false;
+	const view = spawnSync("gh", ["repo", "view", repo, "--json", "hasIssuesEnabled", "--jq", ".hasIssuesEnabled"], { env: githubEnv(repo), encoding: "utf8", timeout: 10_000 });
 	return view.status === 0 && view.stdout.trim() === "true";
 }
 
@@ -46,6 +49,16 @@ async function init(args: string[]) {
 		"key-file": { type: "string" }, tracker: { type: "string" }, "accept-reviewers": { type: "boolean" },
 	} });
 	const file = join(HOME, "machine.json");
+	const selected = flags.author ?? preferredAuthor();
+	const remember = (author?: string) => {
+		if (!author) return;
+		mkdirSync(HOME, { recursive: true });
+		const path = join(HOME, "author");
+		if (author === preferredAuthor()) return;
+		const temp = path + "." + process.pid;
+		writeFileSync(temp, author + "\n", { mode: 0o600, flag: "wx" });
+		renameSync(temp, path);
+	};
 	const personalFile = join(HOME, "config.json");
 	const cwd = process.cwd();
 	const inputPath = (path: string) => path.startsWith("~/") ? join(homedir(), path.slice(2)) : resolve(cwd, path);
@@ -56,7 +69,9 @@ async function init(args: string[]) {
 		if ((requestedBy && JSON.stringify(requestedBy) !== JSON.stringify(config.decision.by)) ||
 			(requestedFile && requestedFile !== config.decision.keyFile) || (flags.tracker && flags.tracker !== config.tracker.kind))
 			throw new Error(`Those choices differ from the ${source} settings. Update the source or use --force to refresh a machine profile.`);
+		if (selected) checkAuthor(config, selected);
 		await checkExisting(config);
+		remember(selected);
 		console.log(`Keeping ${source} settings. Run shepherd doctor in your target repository.`);
 	};
 	const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
@@ -78,12 +93,12 @@ async function init(args: string[]) {
 	const base = loadSettings(defaults(), personal);
 	const config: Record<string, any> = {};
 	const installed = Object.keys(base.authors).filter(has);
-	let authors = flags.author ? [flags.author] : installed.length ? installed : Object.keys(base.authors);
+	let authors = selected ? [selected] : installed.length ? installed : Object.keys(base.authors);
 	if (authors.some(name => !Object.hasOwn(base.authors, name))) throw new Error(`Choose a configured author: ${Object.keys(base.authors).join(", ")}`);
 	const canReview = (author: string) => (["plan", "diff"] as const).every(stage => Object.values(base[stage].seats)
 		.some(seat => seat.family !== base.authors[author] && usable(seat.runner, seat.command)));
 	const possible = Object.keys(base.authors).filter(canReview);
-	if (!flags.author && possible.length && !authors.every(canReview)) {
+	if (!selected && possible.length && !authors.every(canReview)) {
 		const author = await ask(`Which agent will write the code? These authors have an independent reviewer available: ${possible.join(", ")}.`, "Run shepherd init --author NAME for your desktop agent.");
 		if (!possible.includes(author)) throw new Error("The selected author needs an installed reviewer from another family.");
 		authors = [author];
@@ -133,7 +148,7 @@ async function init(args: string[]) {
 	if (personal.tracker?.kind && flags.tracker && flags.tracker !== personal.tracker.kind) throw new Error(`The tracker is set in ${personalFile}. Update it there.`);
 	let tracker = personal.tracker?.kind ?? flags.tracker;
 	const linear = !!(await readKey("LINEAR_API_KEY"));
-	const github = !tracker && top.status === 0 && githubIssues();
+	const github = !tracker && top.status === 0 && githubIssues(base);
 	if (!tracker) tracker = linear !== github ? (linear ? "linear" : "github") : await ask("Where do you keep tickets? Enter github or linear.", "Run shepherd init with --tracker github or --tracker linear.");
 	if (!personal.tracker?.kind) config.tracker = { kind: tracker };
 	if (tracker === "linear" && !linear) await requireKey("LINEAR_API_KEY");
@@ -141,7 +156,8 @@ async function init(args: string[]) {
 		const answer = await ask(`Installed reviewers allow ${reductions.join("; ")}. Use these counts? Enter yes to accept.`, "Install the other reviewers or pass --accept-reviewers to use the detected counts.");
 		if (answer.toLowerCase() !== "yes") throw new Error("No settings saved. Install more reviewers or configure your own seats before retrying.");
 	}
-	loadSettings(defaults(), config, personal);
+	const effective = loadSettings(defaults(), config, personal);
+	if (authors.length === 1) checkAuthor(effective, authors[0]);
 	mkdirSync(HOME, { recursive: true });
 	const temp = `${file}.${process.pid}.tmp`;
 	writeFileSync(temp, JSON.stringify(config, null, "\t") + "\n", { flag: "wx", mode: 0o600 });
@@ -151,7 +167,19 @@ async function init(args: string[]) {
 	} finally {
 		if (existsSync(temp)) unlinkSync(temp);
 	}
+	remember(authors.length === 1 ? authors[0] : undefined);
 	console.log(`Saved ${file}. Review decisions: ${typeof by === "string" ? by : "custom command"}. Tickets: ${tracker}. Run shepherd doctor in your target repository.`);
+}
+
+function checkAuthor(config: Settings, author: string) {
+	for (const stage of ["plan", "diff"] as const) {
+		const seats = expectedSeats(config, stage, author);
+		if (!Array.isArray(seats)) throw new Error(seats.error);
+		for (const name of seats) {
+			const seat = config[stage].seats[name];
+			if (!usable(seat.runner, seat.command)) throw new Error(`Install ${cliOf(seat.runner, seat.command)} for ${author}'s ${stage} review or choose a different author.`);
+		}
+	}
 }
 
 async function checkExisting(config: Settings) {
@@ -172,8 +200,8 @@ if (verb === "init") {
 	try { await init(rest); }
 	catch (error) { console.error(`shepherd: ${error instanceof Error ? error.message : error}`); process.exitCode = 2; }
 } else if (verb === "doctor") {
-	const author = rest[0] === "--author" && rest.length === 2 ? rest[1] : undefined;
-	if (rest.length && !author) { console.error("usage: shepherd doctor [--author <configured name>]"); process.exit(2); }
+	const author = rest[0] === "--author" && rest.length === 2 ? rest[1] : preferredAuthor();
+	if (rest.length && (rest[0] !== "--author" || rest.length !== 2 || !author)) { console.error("usage: shepherd doctor [--author <configured name>]"); process.exit(2); }
 	let bad = 0;
 	const line = (good: boolean | "warn", what: string, fix = "") => {
 		if (good === false) bad++;
@@ -181,8 +209,7 @@ if (verb === "init") {
 	};
 	line(true, `runtime: ${process.versions.bun ? `Bun ${process.versions.bun}` : `Node ${process.versions.node}`}`);
 	line(has("git"), "git", "install git");
-	const signedIn = has("gh") && ok("gh", "auth", "status");
-	line(signedIn, "gh, signed in", "install the GitHub CLI, then: gh auth login");
+	line(has("gh"), "GitHub CLI", "install the GitHub CLI");
 	const inRepo = ok("git", "rev-parse", "--show-toplevel");
 	line(inRepo, "inside a git repository", "run doctor in the repository you will work in");
 	if (inRepo) {
@@ -193,9 +220,13 @@ if (verb === "init") {
 			line(true, `base branch ${baseRef}; policy ${policy.hash}${policy.changed.length ? `, changed from defaults: ${policy.changed.join(", ")}` : " (the defaults)"}`);
 			if (existsSync(join(HOME, "config.json"))) line("warn", "personal config.json overrides team settings", "review this file if an older init created it");
 			line(author ? Object.hasOwn(config.authors, author) : Object.keys(config.authors).some(has), `session author: ${author ?? "local CLI"}`, "select your session with shepherd doctor --author <configured name>");
-			const repo = signedIn && spawnSync("gh", ["repo", "view", "--json", "nameWithOwner,hasIssuesEnabled"], { encoding: "utf8", timeout: 10_000 });
+			const targets = githubTargets(config);
+			const selectedHost = targets.repository && githubEnv(targets.repository).GH_HOST;
+			const signedIn = selectedHost && ok("gh", "auth", "status", "--hostname", selectedHost);
+			if (selectedHost) line(!!signedIn, `gh, signed in to ${selectedHost}`, `run gh auth login --hostname ${selectedHost}`);
+			const repo = signedIn && targets.repository && spawnSync("gh", ["repo", "view", targets.repository, "--json", "nameWithOwner,hasIssuesEnabled"], { env: githubEnv(targets.repository), encoding: "utf8", timeout: 10_000 });
 			const target = repo && repo.status === 0 ? JSON.parse(repo.stdout) : undefined;
-			line(!!target?.nameWithOwner, `GitHub repository${target?.nameWithOwner ? " " + target.nameWithOwner : ""}`, "set the GitHub remote and give gh access");
+			line(!!target?.nameWithOwner && target.nameWithOwner.toLowerCase() === targets.repository?.split("/").slice(-2).join("/").toLowerCase(), `GitHub repository${target?.nameWithOwner ? " " + target.nameWithOwner : ""}`, "set github.repository or a GitHub base remote, and give gh access");
 			for (const authorName of author ? [author] : Object.keys(config.authors))
 				for (const stage of ["plan", "diff"] as const) {
 					// An author this machine does not have is only noted: you will not write with it here.
@@ -220,7 +251,7 @@ if (verb === "init") {
 			else line(has(by.command[0]), `decider: ${by.command[0]}`, "install the configured decision command");
 			if (config.simplify) line(ponytail() ? true : "warn", `simplicity pass: ${config.simplify.skill ?? config.simplify.line}`, 'the Ponytail plugin was not found; do the pass by hand, or turn it off: "simplify": null');
 			if (config.tracker.kind === "linear") line(!!(await readKey("LINEAR_API_KEY")), "tracker: Linear", 'set LINEAR_API_KEY, or use GitHub Issues: "tracker": {"kind": "github"}');
-			else line(target?.hasIssuesEnabled === true, "tracker: GitHub Issues", "enable Issues on the target repository or configure Linear");
+			else line((targets.issueRepository === targets.repository ? target?.hasIssuesEnabled === true : githubIssues(config)), `tracker: GitHub Issues (${targets.issueRepository ?? "choose a repository"})`, "enable Issues on the target repository or configure Linear");
 			const checks = config.precheck;
 			if (testManager) line(has(testManager), `package test command: ${testManager} run test`, `install ${testManager} or configure the team's precheck`);
 			line(!!(checks.steps.length || checks.tests || checks.ciOnly), checks.ciOnly ? "precheck: CI only (a passing check is required on the PR head)" : `precheck: ${[...checks.steps.map(s => s.name), ...(checks.tests ? ["tests"] : [])].join(", ") || "none"}`, "configure precheck.steps, precheck.tests, or explicitly choose precheck.ciOnly");
@@ -229,7 +260,7 @@ if (verb === "init") {
 			line(false, `settings: ${error instanceof Error ? error.message : error}`);
 		}
 	}
-	console.log(bad ? `\n${bad} problem${bad === 1 ? "" : "s"} to fix.` : "\nSetup checks passed. In your agent: /Shepherd <ticket>. The run verifies reviewer access and actual check results.");
+	console.log(bad ? `\n${bad} problem${bad === 1 ? "" : "s"} to fix.` : `\nSetup checks passed. In your agent: ${author === "codex" ? "$shepherd" : "/Shepherd"} <ticket>. The first review verifies access.`);
 	process.exit(bad ? 1 : 0);
 } else {
 	console.error("usage: shepherd doctor | shepherd init [--force]");

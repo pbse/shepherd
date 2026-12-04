@@ -21,12 +21,13 @@ for (const path of ["bin", "Tools", "shepherd.defaults.json"]) cpSync(join(tools
 const shepherd = join(install, "bin/shepherd");
 const gate = (args: string) => sh(`${shepherd} gate ${args}`);
 const seat = (name: string, review: string) => writeFileSync(join(fake, name), review);
-const PASS = "Could not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
-const PLAN_PASS = "Could not verify: none\nSCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 9, Proof of outcome 9\nBLOCKING: 0\nVERDICT: PASS\n";
-const FAIL = "BLOCKING: greet() drops the name it is given, a.ts:1\nRepair case: {\"input\":\"one name\",\"at\":\"greeting\",\"before\":\"hello\",\"expected\":\"hello Ada\"}\nCould not verify: none\nBLOCKING: 1\nVERDICT: FAIL\n";
+const PASS = "Reviewed input: diff\nCould not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
+const PLAN_PASS = "Reviewed input: plan\nCould not verify: none\nSCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 9, Proof of outcome 9\nBLOCKING: 0\nVERDICT: PASS\n";
+const FAIL = "Reviewed input: diff\nBLOCKING: greet() drops the name it is given, a.ts:1\nRepair case: {\"input\":\"one name\",\"at\":\"greeting\",\"before\":\"hello\",\"expected\":\"hello Ada\"}\nCould not verify: none\nBLOCKING: 1\nVERDICT: FAIL\n";
 
 const reviewer = (name: string) => ({ family: name, runner: "command", model: name, effort: "high", minutes: 1, command: ["sh", "-c", 'cat "$FAKE/{model}"'] });
 const settings = {
+	github: { repository: "example/demo" },
 	simplify: null,
 	hooks: { implement: ["team/SKILL.md"], diff: ["team/SKILL.md"], ci: ["team/SKILL.md"], merge: ["team/SKILL.md"] },
 	precheck: { steps: [{ name: "greeting", run: 'node --experimental-strip-types --input-type=module -e \'import { greet } from "./a.ts"; if (greet("Ada") !== "hello Ada") process.exit(1)\'' }] },

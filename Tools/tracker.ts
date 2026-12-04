@@ -9,6 +9,7 @@
 // Linear uses Shepherd's credential lookup; GitHub Issues uses gh.
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { githubEnv, githubTargets } from "./github.ts";
 import { loadConfig, readKey } from "./config.ts";
 
 function die(why: string): never {
@@ -20,7 +21,9 @@ const flag = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 
 const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
 if (top.status !== 0) die("run it inside the repository");
 process.chdir(top.stdout.trim());
-const { tracker } = loadConfig().config;
+const config = loadConfig().config;
+const { tracker } = config;
+const target = tracker.kind === "github" ? githubEnv(githubTargets(config).issueRepository) : undefined;
 const body = (file: string | undefined) => (file && existsSync(file) ? readFileSync(file, "utf8") : die(`no body file ${file ?? ""}`));
 const stateName = (key: string) => tracker.states[key as keyof typeof tracker.states] ?? die("the state is started, review or done");
 
@@ -53,7 +56,7 @@ async function linearIssue(id: string) {
 }
 
 const gh = (...args: string[]) => {
-	const r = spawnSync("gh", args, { encoding: "utf8" });
+	const r = spawnSync("gh", args, { env: target, encoding: "utf8", timeout: 30_000 });
 	return r.status === 0 ? r.stdout.trim() : die(`gh ${args.slice(0, 3).join(" ")}: ${(r.stderr || r.error?.message || "").trim()}`);
 };
 const number = (id: string) => id.match(/^(?:#|gh-)?(\d+)$/i)?.[1] ?? die(`${id} is not a GitHub issue number`);
@@ -103,7 +106,7 @@ const commands: Record<string, () => Promise<void>> = {
 			if (key === "done") return console.log(gh("issue", "close", n));
 			gh("label", "create", name, "--force");
 			const other = key === "started" ? tracker.states.review : tracker.states.started;
-			spawnSync("gh", ["issue", "edit", n, "--remove-label", other], { stdio: "ignore" });
+			spawnSync("gh", ["issue", "edit", n, "--remove-label", other], { env: target, stdio: "ignore", timeout: 30_000 });
 			return console.log(gh("issue", "edit", n, "--add-label", name));
 		}
 		const i = await linearIssue(id);

@@ -1,6 +1,7 @@
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { loadSettings, expectedSeats } from "./roster.ts";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -113,6 +114,8 @@ it("requires consent for fewer reviewers and can repair a broken machine profile
 
 it("asks when provider keys or trackers give several choices", () => {
 	const p = project();
+	p.run("git", "remote", "add", "origin", "https://github.com/example/demo.git");
+	p.run("git", "update-ref", "refs/remotes/origin/main", "HEAD");
 	p.env.OPENAI_API_KEY = "fixture-openai";
 	p.env.TYPESAFE_API_KEY = "fixture-jev";
 	p.env.LINEAR_API_KEY = "fixture-linear";
@@ -145,7 +148,7 @@ it("runs ordered team skills from the base and resumes at the next unfinished sk
 	}
 	p.run("git", "add", "first", "second");
 	const hooks = { pickup: ["first/SKILL.md", "second/SKILL.md"], plan: ["first/SKILL.md"], diff: ["second/SKILL.md"], ci: ["first/SKILL.md"], merge: ["second/SKILL.md"] };
-	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ hooks }));
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ hooks, github: { repository: "example/demo" } }));
 	p.commit();
 	p.run("git", "switch", "-qc", "feature");
 	writeFileSync(join(p.root, "first/SKILL.md"), "Instructions from the unreviewed branch.");
@@ -216,23 +219,29 @@ it("uses the team's package manager and refuses to infer checks from an empty te
 	expect(p.cli("gate", "settings").out).toContain("cannot find a shared commit");
 });
 
-it("allows a CI-only team to open a reviewed PR and requires a passing hosted check before merge", () => {
+it.each([true, false])("carries a reviewed change to its required CI or local proof (CI only: %s)", (ciOnly) => {
 	const p = project();
-	const seat = { family: "team", runner: "command", model: "checker", effort: "high", minutes: 1, command: ["check-review"] };
+	const seat = { family: "team", runner: "command", model: "checker", effort: "high", minutes: 1, command: ["check-review", "{stage}"] };
 	const stage = { count: 1, seats: { gemini: null, codex: null, claude: null, team: seat } };
-	const settings = { plan: stage, diff: stage, simplify: null, decision: { by: "owner" }, tracker: { kind: "github" },
-		precheck: { ciOnly: true }, merge: { command: "echo {sha} > .git/fixture-merged" } };
+	const steady = { ...seat, family: "second", model: "steady", command: ["steady-review"] };
+	writeFileSync(join(p.root, "review-rules.md"), "Verify the greeting.");
+	p.run("git", "add", "review-rules.md");
+	const settings = { github: { repository: "example/demo" }, plan: stage, diff: { count: 2, seats: { ...stage.seats, steady } }, simplify: null, decision: { by: "owner" }, tracker: { kind: "github" },
+		precheck: ciOnly ? { ciOnly: true } : { steps: [{ name: "lint", run: ":" }], tests: { run: "sh -c 'test ! -f .git/unit-red'", select: "git diff --name-only {base} {candidate} -- greeting", report: "none", msPerFile: 1, first: [] } }, merge: { command: 'test "$GH_REPO" = example/demo && echo {sha} > .git/fixture-merged' } };
 	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify(settings));
 	p.commit();
 	p.run("git", "switch", "-qc", "change");
+	Object.assign(p.env, { GH_REPO: "wrong/fork" });
 	p.executable("gh", `case "$1:$2" in
 auth:status) exit 0 ;;
-repo:view) echo '{"nameWithOwner":"example/demo","hasIssuesEnabled":true}' ;;
-pr:checks) while read -r line; do echo "$line"; done <.git/checks ;;
-pr:view) if [ "$5" = headRefOid ]; then git rev-parse HEAD; else printf '{"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"%s","labels":[]}' "$(git rev-parse HEAD)"; fi ;;
+repo:view) test "$3" = example/demo || exit 2; echo '{"nameWithOwner":"example/demo","hasIssuesEnabled":true}' ;;
+pr:checks) test "$GH_REPO" = example/demo || exit 2; while read -r line; do echo "$line"; done <.git/checks ;;
+pr:view) test "$GH_REPO" = example/demo || exit 2; if [ "$5" = headRefOid ]; then git rev-parse HEAD; else printf '{"state":"OPEN","isDraft":false,"baseRefName":"main","headRefOid":"%s","labels":[]}' "$(git rev-parse HEAD)"; fi ;;
 *) exit 1 ;;
 esac`);
-	p.executable("check-review", "printf '%s\\n' 'Could not verify: none' 'SCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 10, Proof of outcome 10' 'BLOCKING: 0' 'VERDICT: PASS'");
+	const passingReview = 'echo "Reviewed input: $1"\n' + "printf '%s\\n' 'Could not verify: none' 'SCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 10, Proof of outcome 9' 'BLOCKING: 0' 'VERDICT: PASS'";
+	p.executable("steady-review", 'echo ran >> .git/steady-calls\n' + passingReview.replace("$1", "diff"));
+	p.executable("check-review", passingReview);
 	expect(p.cli("doctor", "--author", "codex").code).toBe(0);
 	mkdirSync(join(p.root, "docs/plans"), { recursive: true });
 	writeFileSync(join(p.root, "docs/plans/change.md"), "# Plan\n## Acceptance criteria\n1. Print hello.\n");
@@ -241,18 +250,103 @@ esac`);
 	expect(gate("proceed").code).toBe(0);
 	writeFileSync(join(p.root, "greeting"), "hello\n");
 	p.run("git", "add", "docs/plans/change.md", "greeting");
-	expect(gate("diff", "docs/plans/change.md", "--author", "codex").code).toBe(0);
-	expect(p.cli("precheck").out).toContain("CI only");
-	expect(gate("record").out).toContain("passing head check required");
+	mkdirSync(p.home, { recursive: true });
+	writeFileSync(join(p.home, "config.json"), '{"rules":["MISSING.md"]}');
+	expect(p.cli("doctor", "--author", "codex").code).toBe(1);
+	writeFileSync(join(p.home, "config.json"), '{"rules":["review-rules.md"]}');
+	expect(p.cli("doctor", "--author", "codex").code).toBe(0);
+	expect(gate("diff", "docs/plans/change.md", "--author", "codex").out).toContain("different settings");
+	writeFileSync(join(p.home, "config.json"), '{"plan":{"bar":40}}');
+	expect(gate("diff", "docs/plans/change.md", "--author", "codex").code).toBe(2);
+	writeFileSync(join(p.home, "config.json"), "{}");
+	p.executable("check-review", passingReview.replace("Could not verify: none", "Could not verify: I could not access the repository or its diff."));
+	let manifest = "docs/plans/change.md";
+	const diff = () => gate("diff", manifest, "--author", "codex");
+	expect(diff().code).toBe(1);
+	expect(gate("record").code).not.toBe(0);
+	p.executable("check-review", passingReview.replace("Could not verify: none", "Could not verify: optional: post-release observation"));
+	if (!ciOnly) {
+		manifest = ".git/expanded-manifest";
+		writeFileSync(join(p.root, manifest), "Also inspect the greeting caller.");
+	}
+	const rerun = diff();
+	expect(rerun.code).toBe(0);
+	expect(readFileSync(join(p.root, ".git/steady-calls"), "utf8")).toBe(ciOnly ? "ran\n" : "ran\nran\n");
+	expect(rerun.out.includes("reused")).toBe(ciOnly);
+	expect(p.cli("precheck").code).toBe(0);
+	expect(gate("record").code).toBe(0);
 	p.run("git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "greet");
 	const head = p.run("git", "rev-parse", "HEAD").out.trim();
 	const merge = (checks: object[]) => {
 		writeFileSync(join(p.root, ".git/checks"), JSON.stringify(checks) + "\n");
 		return gate("merge", "1", "--head", head, "--approved", "fixture approval");
 	};
+	if (!ciOnly) {
+		expect(merge([]).code).toBe(0);
+		expect(p.cli("precheck").out).toContain("no unit files");
+		expect(p.cli("precheck").code).toBe(0);
+		expect(merge([]).code).toBe(0);
+		writeFileSync(join(p.root, ".git/unit-red"), "1");
+		expect(p.cli("precheck", "--full").code).toBe(1);
+		p.cli("precheck");
+		expect(merge([]).code).toBe(2);
+		unlinkSync(join(p.root, ".git/unit-red"));
+		expect(p.cli("precheck", "--full").code).toBe(0);
+		expect(merge([]).code).toBe(0);
+		expect(p.cli("precheck").code).toBe(0);
+		expect(gate("record").code).toBe(0);
+		expect(merge([]).code).toBe(0);
+		return;
+	}
 	expect(merge([]).out).toContain("at least one passing hosted check");
 	expect(merge([{ name: "unit", bucket: "skipping" }]).code).toBe(2);
 	expect(existsSync(join(p.root, ".git/fixture-merged"))).toBe(false);
 	expect(merge([{ name: "unit", bucket: "pass" }]).code).toBe(0);
 	expect(readFileSync(join(p.root, ".git/fixture-merged"), "utf8").trim()).toBe(head);
 }, 60_000);
+
+it("handles help without running checks and remembers the desktop author", () => {
+	const p = project();
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ precheck: { steps: [{ name: "marker", run: "echo ran > .git/marker" }] } }));
+	p.commit();
+	expect(p.cli("precheck", "--help").code).toBe(0);
+	expect(existsSync(join(p.root, ".git/marker"))).toBe(false);
+	expect(p.cli("precheck", "--typo").code).toBe(2);
+	expect(existsSync(join(p.root, ".git/shepherd"))).toBe(false);
+	const fresh = project();
+	unlinkSync(join(fresh.env.PATH, "codex"));
+	const options = ["--decider", "owner", "--tracker", "github", "--accept-reviewers"];
+	expect(fresh.cli("init", "--author", "codex", ...options).code).toBe(0);
+	expect(fresh.cli("gate", "roster").out).toContain("reviewing codex's work");
+	expect(fresh.cli("init", "--author", "claude", ...options).code).toBe(2);
+	expect(fresh.cli("gate", "roster").code).toBe(0);
+});
+
+it("reads an upstream issue when gh defaults to the fork", () => {
+	const p = project();
+	p.run("git", "remote", "add", "origin", "git@github.com:writer/demo.git");
+	p.run("git", "remote", "add", "upstream", "https://github.com/team/demo.git");
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ remote: "upstream", tracker: { kind: "github" } }));
+	p.commit();
+	for (const name of ["origin", "upstream"]) p.run("git", "update-ref", "refs/remotes/" + name + "/main", "HEAD");
+	Object.assign(p.env, { GH_REPO: "writer/demo" });
+	p.executable("gh", `printf '{"number":42,"url":"https://github.com/%s/issues/42","state":"OPEN","labels":[],"assignees":[],"comments":[]}' "$GH_REPO"`);
+	expect(JSON.parse(p.cli("tracker", "issue", "42").out).url).toBe("https://github.com/team/demo/issues/42");
+	mkdirSync(p.home, { recursive: true });
+	writeFileSync(join(p.home, "config.json"), JSON.stringify({ github: { issueRepository: "tracker/work", pushRemote: "origin" } }));
+	expect(JSON.parse(p.cli("gate", "hosting").out)).toMatchObject({ repository: "team/demo", issueRepository: "tracker/work", pushRemote: "origin", pushRepository: "writer/demo" });
+	expect(existsSync(join(p.root, ".git/shepherd"))).toBe(false);
+	expect(JSON.parse(p.cli("tracker", "issue", "42").out).url).toBe("https://github.com/tracker/work/issues/42");
+	writeFileSync(join(p.home, "config.json"), JSON.stringify({ github: { repository: "writer/demo" } }));
+	expect(p.cli("tracker", "issue", "42").code).not.toBe(0);
+});
+
+it("can use both published reviewer examples for both authors", () => {
+	for (const file of ["README.md", "docs/configuration.md"]) {
+		const block = readFileSync(join(skill, file), "utf8").split(/\x60{3}jsonc?\n/).slice(1)
+			.map(part => part.split("\x60\x60\x60")[0]).find(part => part.includes('"diff"') && part.includes('"count"'));
+		const settings = loadSettings(JSON.parse(readFileSync(join(skill, "shepherd.defaults.json"), "utf8")), JSON.parse(block!));
+		for (const author of ["claude", "codex"]) for (const stage of ["plan", "diff"] as const)
+			expect(Array.isArray(expectedSeats(settings, stage, author))).toBe(true);
+	}
+});

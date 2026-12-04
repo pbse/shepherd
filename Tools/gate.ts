@@ -23,7 +23,8 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairCase, repairProblem, type CapPacket } from "./cap-decision.ts";
-import { HOME, ignoreTmp, loadConfig, SKILL_DIR } from "./config.ts";
+import { githubEnv, githubTargets } from "./github.ts";
+import { HOME, ignoreTmp, loadConfig, preferredAuthor, SKILL_DIR } from "./config.ts";
 import {
 	AXES,
 	agyListing,
@@ -71,6 +72,7 @@ import {
 	type Stage,
 	unexplained,
 	unverifiedOf,
+	reviewAccess,
 	verdictOf,
 } from "./roster.ts";
 
@@ -120,7 +122,7 @@ const forkPoint = (ref = "HEAD") => git(["merge-base", BASE, ref]);
 // The main checkout, which names the repository in the user-level history.
 const COMMON = git(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
 const REPO = dirname(COMMON);
-const observational = ["clock", "cap-report"].includes(process.argv[2]);
+const observational = ["clock", "cap-report", "hosting"].includes(process.argv[2]);
 if (!observational) ignoreTmp(cfg.tmpDir);
 const dir = join(git(["rev-parse", "--absolute-git-dir"]), "shepherd");
 if (!observational) mkdirSync(dir, { recursive: true });
@@ -168,12 +170,11 @@ function pendingHook(stage: HookStage, snapshot?: string, pr?: string) {
 			const why = undecided(rows);
 			if (why) return refuse(why);
 			const decision = rows.findLast(r => r.kind === "decision");
-			if (decision.policy !== POLICY.hash) return refuse("the plan decision used different settings");
 			anchor = String(decision.start);
 			break;
 		}
 		case "plan": case "diff": anchor = snapshot ?? fingerprint(); break;
-		case "ci": case "merge": anchor = `PR ${pr} at ${snapshot}`; break;
+		case "ci": case "merge": anchor = `${hostEnv().GH_REPO} PR ${pr} at ${snapshot}`; break;
 	}
 	const base = forkPoint();
 	for (const skill of skills) {
@@ -269,7 +270,7 @@ const PLAN_CARD = [
 	`Write them as one line just before the BLOCKING line: SCORES: ${AXES.map((a) => `${a} <n>`).join(", ")}`,
 ].join("\n");
 // A plan answer refused only for its lines is asked once more with this, its refusal and its previous answer.
-const REASK = "Your previous answer to this review, below, was refused. Give the same review again, ending with the lines in the form above; change a finding or a score only where the correction needs it. The refusal: ";
+const REASK = "Your previous answer below was refused. Reopen the required plan or diff and check it before answering. If access still fails, say so. Correct the response using the requested format. The refusal: ";
 
 
 // What each runner lists, read once per command; Claude lists nothing, and its CLI resolves an alias to the newest.
@@ -337,7 +338,7 @@ function seatsFor(stage: Stage, author: string, args: string[]): string[] {
 }
 // How a call runs. agy-review runs both of its tries itself, so its seat's limit is both timeouts plus a minute. A
 // command seat's arguments take {model}, {effort}, {minutes}, {promptFile}, {prompt} and {cwd}; its stdout is the review.
-function invocation(c: Call, prompt: string, file: string): { argv: string[]; env: Record<string, string>; ceiling: number } {
+function invocation(c: Call, prompt: string, file: string, stage: string): { argv: string[]; env: Record<string, string>; ceiling: number } {
 	if (c.runner === "codex")
 		return { argv: ["codex", "exec", "--disable", "memories", "--sandbox", "read-only", "-m", c.id, "-c", `model_reasoning_effort=${c.effort}`, prompt], env: {}, ceiling: c.minutes * MIN };
 	if (c.runner === "claude")
@@ -347,8 +348,8 @@ function invocation(c: Call, prompt: string, file: string): { argv: string[]; en
 			ceiling: c.minutes * MIN,
 		};
 	if (c.runner === "command") {
-		const values: Record<string, string> = { model: c.id, effort: c.effort, minutes: String(c.minutes), promptFile: file, prompt, cwd: process.cwd() };
-		return { argv: (c.command ?? []).map((a) => a.replace(/\{(model|effort|minutes|promptFile|prompt|cwd)\}/g, (_, k) => values[k])), env: {}, ceiling: c.minutes * MIN };
+		const values: Record<string, string> = { stage, model: c.id, effort: c.effort, minutes: String(c.minutes), promptFile: file, prompt, cwd: process.cwd() };
+		return { argv: (c.command ?? []).map((a) => a.replace(/\{(model|effort|minutes|promptFile|prompt|cwd|stage)\}/g, (_, k) => values[k])), env: {}, ceiling: c.minutes * MIN };
 	}
 	return {
 		argv: [AGY_REVIEW, process.cwd(), file],
@@ -387,7 +388,7 @@ for (const signal of ["SIGINT", "SIGTERM"] as const)
 	});
 
 async function attempt(c: Call, file: string, prompt: string, out: string, stage: string) {
-	const { argv, env, ceiling } = invocation(c, prompt, file);
+	const { argv, env, ceiling } = invocation(c, prompt, file, stage);
 	const start = Date.now();
 	const [cmd, ...args] = argv;
 	const stdio = ["ignore", openSync(`${out}.out`, "w"), openSync(`${out}.err`, "w")] as const;
@@ -426,7 +427,8 @@ async function attempt(c: Call, file: string, prompt: string, out: string, stage
 	writeFileSync(`${out}.md`, text);
 	const { verdict, lines } = verdictOf(text);
 	const card = stage === "plan" && verdict ? planCard(text, verdict, cfg.plan.bar) : undefined;
-	const refused = card && "error" in card ? card.error : stage === "diff" && verdict ? countCheck(text, verdict) : undefined;
+	const format = card && "error" in card ? card.error : stage === "diff" && verdict ? countCheck(text, verdict) : undefined;
+	const refused = format ?? (verdict ? reviewAccess(text, stage, verdict) : undefined);
 	const why = (
 		[
 			[spawnError, `spawn ${spawnError}`],
@@ -464,6 +466,7 @@ async function attempt(c: Call, file: string, prompt: string, out: string, stage
 		// Answered but in the wrong lines: the seat is asked once more.
 		malformed: !!why && exit === 0 && !timedOut && !signal && !spawnError && /\S/.test(text),
 		reask: !!c.reask,
+		answerHash: createHash("sha256").update(text).digest("hex"),
 		unverified: unverifiedOf(text),
 		tries,
 		review: `${out}.md`,
@@ -482,13 +485,13 @@ function cut(live: { call: Call; start: number; out: string } | undefined, stage
 	const err = sofar(`${out}.err`);
 	const text = sofar(`${out}.out`);
 	const said = verdictOf(text).verdict;
-	const verdict = said && (stage === "plan" ? "error" in planCard(text, said, cfg.plan.bar) : countCheck(text, said)) ? undefined : said;
+	const verdict = said && (reviewAccess(text, stage, said) || (stage === "plan" ? "error" in planCard(text, said, cfg.plan.bar) : countCheck(text, said))) ? undefined : said;
 	const tries = c.runner === "agy" ? agyTries(err, effortOf(c), verdict, false, true) : [];
 	return [{ seat: c.seat, runner: c.runner, requested: c.id, effort: c.effort, served: null, start, end: Date.now(), outcome: "cancelled", tries }];
 }
 
 function rosterCommand(args: string[]) {
-	const author = args.includes("--author") ? (flag(args, "--author") ?? "") : Object.keys(cfg.authors)[0];
+	const author = args.includes("--author") ? (flag(args, "--author") ?? "") : (preferredAuthor() ?? Object.keys(cfg.authors)[0]);
 	const skill = skillIdentity(args);
 	console.log(`settings: ${loaded.files.join(" + ")}`);
 	for (const [stage, skills] of Object.entries(cfg.hooks)) if (skills.length) console.log(`team skills at ${stage}: ${skills.join(", ")}`);
@@ -630,6 +633,7 @@ function savedReview(round: any, seat: any) {
 		try {
 			const text = readFileSync(file, "utf8");
 			if (!seat.verdict) return text; // An explicit owner override may carry an unanswered plan seat.
+			if (round.accessVersion && reviewAccess(text, round.stage, seat.verdict)) return;
 			if (verdictOf(text).verdict === seat.verdict && !countCheck(text, seat.verdict) && (!seat.card || blockingLines(text).length === seat.card.blocking)) return text;
 		} catch { /* Try the retained copy. */ }
 	};
@@ -930,12 +934,18 @@ async function round(stage: string, file: string, args: string[]) {
 	const cap = authorizedCap(stage as Stage, args, tree, base, false, skill.ran);
 	// Deferred work is linked to another ticket: a Linear or GitHub issue URL that is not this worktree's own.
 	const url = manifest.match(/^Cap follow-up: (\S+)$/m)?.[1] ?? "";
-	const linked =
-		url.match(/^https:\/\/linear\.app\/[a-z0-9-]+\/issue\/([A-Za-z]+-\d+)(?:\/[a-z0-9-]*)?$/)?.[1]?.toUpperCase() ??
-		url.match(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/(\d+)$/)?.[1];
-	const name = basename(process.cwd());
-	const own = name.match(/^gh-(\d+)/i)?.[1] ?? name.match(/^[A-Za-z]+-\d+/)?.[0]?.toUpperCase() ?? name.match(/^\d+/)?.[0];
-	if (cap?.action === "followup" && (!linked || linked === own)) refuse("link the deferred work to another ticket in the manifest: Cap follow-up: <issue URL>");
+	if (cap?.action === "followup") {
+		const name = basename(process.cwd());
+		const linear = url.match(/^https:\/\/linear\.app\/[a-z0-9-]+\/issue\/([A-Za-z]+-\d+)(?:\/[a-z0-9-]*)?$/i)?.[1].toUpperCase();
+		const ownLinear = name.match(/^[A-Za-z]+-\d+/)?.[0]?.toUpperCase();
+		const issue = url.match(/^https:\/\/([\w.:-]+)\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)$/i);
+		const repo = githubTargets(cfg).issueRepository?.toLowerCase();
+		const host = repo?.split("/").length === 3 ? repo.split("/")[0] : "github.com";
+		const ownNumber = name.match(/^(?:gh-)?(\d+)(?:-|$)/i)?.[1];
+		const otherIssue = issue && issue[1].toLowerCase() === host &&
+			(issue[2].toLowerCase() !== repo?.split("/").slice(-2).join("/") || issue[3] !== ownNumber);
+		if (!(linear && linear !== ownLinear) && !otherIssue) refuse("link the deferred work to another ticket in the manifest: Cap follow-up: <issue URL>");
+	}
 	if (stage === "diff" && tree !== git(["write-tree"])) refuse("a diff round reviews the staged tree; stage or remove every other change first");
 	// The author's attestation of a simplicity pass on exactly this base and tree (SKILL.md, Simplicity pass; settings: simplify).
 	const key = `${base.slice(0, 10)}/${tree.slice(0, 10)}`;
@@ -967,12 +977,27 @@ async function round(stage: string, file: string, args: string[]) {
 	// A delta builds on the round before it, so that round must have been reviewed under the same plan decision.
 	const before = delta && read().find((r) => r.kind === "gate" && r.stage === stage && r.run === delta.receipt.from);
 	if (stage === "diff" && before && before.decision !== decided) refuse(`diff run ${before.run} was reviewed under another plan decision; run a full round`);
-	const prompt = `${READ_ONLY}\n${CONTRACT}${stage === "plan" ? `\n${PLAN_CARD}` : ""}${binding}\n\n${manifest}${carried}${delta ? `\n\n${delta.text}` : ""}`;
+	const access = `Inspect the required ${stage} for candidate tree ${tree}. Before the score or blocking count, write "Reviewed input: ${stage}" for either verdict if you read it, or "Reviewed input: unavailable" if you could not. For a PASS, write "Could not verify: none" or "Could not verify: optional: <item>" for evidence outside the required review.`;
+	const rules = Object.entries(loaded.ruleBlobs).map(([path, oid]) => `Reviewer rule ${JSON.stringify(path)}: read git cat-file blob ${oid}`).join("\n");
+	const prompt = `${READ_ONLY}\n${access}\n${rules}\n${CONTRACT}${stage === "plan" ? `\n${PLAN_CARD}` : ""}${binding}\n\n${manifest}${carried}${delta ? `\n\n${delta.text}` : ""}`;
 	
 	const resolved = seatsFor(stage as Stage, author, args).map((seat) => seatCall(stage as Stage, seat));
 	const refusals = resolved.filter((c): c is string => typeof c === "string");
 	if (refusals.length) refuse(refusals.join("; "));
 	const calls = resolved as Call[];
+	// Only an incomplete round with no real FAIL may lend a pass. A new manifest, policy, model,
+	// author, plan decision or candidate buys a new review even when the changed files look alike.
+	const signature = createHash("sha256").update(JSON.stringify([stage, tree, base, author, decided, POLICY.hash, skill.ran, calls, prompt]));
+	if (skill.ran.includes("unversioned"))
+		for (const file of ["gate.ts", "roster.ts", "config.ts", "agy-review"])
+			signature.update(readFileSync(join(SKILL_DIR, "Tools", file)));
+	const reviewKey = signature.digest("hex");
+	const lastReview = rows.findLast(r => r.kind === "gate");
+	const reusable = !moreRounds && !cap && !args.includes("--reread") && !args.includes("--waive") &&
+		lastReview?.reviewKey === reviewKey && !lastReview.void && !lastReview.cancelled &&
+		!lastReview.moreRounds && !lastReview.capDecision && !lastReview.rereadOf && !lastReview.waived?.length &&
+		lastReview.seats.some((s: any) => !s.verdict) && lastReview.seats.every((s: any) => !s.verdict || s.verdict === "PASS")
+		? lastReview : undefined;
 	const run = Math.max(0, ...read().filter((r) => r.kind === "gate" && r.stage === stage).map((r) => r.run)) + 1;
 	const promptFile = join(dir, `${stage}-${run}-prompt.md`);
 	const reservedRun = cap?.run ?? (moreRounds && capped ? capped.at(-1) : undefined);
@@ -985,7 +1010,7 @@ async function round(stage: string, file: string, args: string[]) {
 	}
 	const start = Date.now();
 	const receipt = (fields: object) => {
-		const row = { kind: "gate", stage, run, author, base, tree, start, end: Date.now(), skill, policy: POLICY.hash, prompt: promptFile, ponytail, moreRounds, rereadOf, waived: waivedIn(args), capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
+		const row = { kind: "gate", reviewKey, accessVersion: 1, stage, run, author, base, tree, start, end: Date.now(), skill, policy: POLICY.hash, prompt: promptFile, ponytail, moreRounds, rereadOf, waived: waivedIn(args), capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
 		appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 		keep(row);
 	};
@@ -1004,6 +1029,16 @@ async function round(stage: string, file: string, args: string[]) {
 		calls.map(async (first) => {
 			const p = progress.get(first.seat)!;
 			const { attempts } = p;
+			const prior = reusable?.seats.find((s: any) => s.seat === first.seat && s.verdict === "PASS");
+			const answerText = prior && savedReview(reusable, prior);
+			const priorAttempt = prior?.attempts.at(-1);
+			if (answerText && priorAttempt?.answerHash === createHash("sha256").update(answerText).digest("hex") && !unexplained(priorAttempt)) {
+				const copy = join(dir, `${stage}-${run}-${first.seat}-reused.md`);
+				writeFileSync(copy, answerText);
+				attempts.push({ ...priorAttempt, review: copy, reusedFrom: reusable.run });
+				console.log(`${first.seat} PASS reused from ${stage} run ${reusable.run} on the same inputs`);
+				return { ...prior, attempts, reusedFrom: reusable.run };
+			}
 			for (let c: Call | undefined = first; c && !cancelled; ) {
 				const out = join(dir, `${stage}-${run}-${c.seat}${c.fallback === first.fallback ? "" : "-fallback"}${c.reask ? "-reask" : ""}`);
 				const ask = c.reask ? `${prompt}\n\n${REASK}${c.reask.why}\n\n${readFileSync(c.reask.review, "utf8")}` : prompt;
@@ -1108,6 +1143,7 @@ const splitOf = (all: any[]) => {
 function undecided(all: any[]): string | undefined {
 	const planRound = planRounds(all).at(-1);
 	const decision = all.filter((r) => r.kind === "decision").at(-1);
+	if (decision && decision.policy !== POLICY.hash) return "the plan decision used different settings; review the plan again under the current policy";
 	if (planRound) return decision?.outcome === "split" || decision?.run !== planRound.run ? `plan run ${planRound.run} has no decision; run gate.ts proceed` : undefined;
 	return splitOf(all) ? undefined : "no plan decision; run a plan round, or gate.ts proceed --split <worktree> for a PR split from a decided plan";
 }
@@ -1145,6 +1181,9 @@ function proceed(args: string[]) {
 	if (!round) refuse("no plan round to decide on");
 	if (fingerprint() !== round.tree) refuse(`the worktree changed after plan run ${round.run}; send the change to the seats as a delta (SKILL.md rule 8)`);
 	if (round.policy !== POLICY.hash) refuse(`the settings changed since plan run ${round.run} (policy ${round.policy ?? "unrecorded"}, now ${POLICY.hash}); run the round again under them`);
+	for (const seat of round.seats) {
+		if (seat.verdict === "PASS" && reviewAccess(savedReview(round, seat) ?? "", "plan")) refuse("a plan reviewer did not confirm access to the required plan; run the plan review again");
+	}
 	const cap = args.includes("--cap-decision") && authorizedCap("plan", args, round.tree, forkPoint(), true, skillIdentity(args).ran);
 	for (const s of round.seats) {
 		console.log(`${s.seat.padEnd(8)} ${s.card ? `${s.card.total}/40, ${s.card.blocking} blocking` : "no scorecard"} ${s.attempts?.at(-1)?.review ?? ""}`);
@@ -1420,10 +1459,10 @@ function record(args: string[]) {
 	if (!closed && !round.seats.every((s: { verdict?: string }) => s.verdict === "PASS")) no(`diff run ${round.run} did not pass on every seat`);
 	if (round.policy !== POLICY.hash) no(`the settings changed since diff run ${round.run} (policy ${round.policy ?? "unrecorded"}, now ${POLICY.hash}); rerun the round under them`);
 	// The approval rests on what each seat wrote, not on the receipt alone: its review must still read as a pass.
-	for (const s of closed ? [] : round.seats) {
+	for (const s of round.seats.filter((seat: any) => !closed || seat.verdict === "PASS")) {
 		const review: string | undefined = s.attempts?.at(-1)?.review;
 		const text = savedReview(round, s);
-		if (text === undefined || verdictOf(text).verdict !== "PASS" || countCheck(text, "PASS"))
+		if (text === undefined || verdictOf(text).verdict !== "PASS" || countCheck(text, "PASS") || reviewAccess(text, "diff"))
 			no(`diff run ${round.run}'s ${s.seat} review (${review ?? "none"}) does not read as the pass its receipt records; rerun the round`);
 	}
 	const reviewed: string = closed?.tree ?? round.tree;
@@ -1483,8 +1522,10 @@ function record(args: string[]) {
 	const { red } = redOf(check);
 	if (red.length) no(`precheck's last run on that tree is red: ${red.join("; ")}`);
 	// A skipped step proves nothing about its earlier failure on this tree (SKILL.md stage 4).
+	const sameTree = runs.filter(r => !r.void && r.tree === candidate && r.base === fork && r.policy === check.policy && r !== check);
+	const lastFullPass = sameTree.findLastIndex(r => r.full && r.ran && !r.red.length && !r.unattributed && !r.skipped.length);
 	const lost = skippedRed(
-		runs.filter((r) => !r.void && r.tree === candidate && r.base === fork && r !== check).map((r) => ({ start: r.start, red: redOf(r).red })),
+		sameTree.slice(lastFullPass + 1).map((r) => ({ start: r.start, red: redOf(r).red })),
 		check.skipped ?? [],
 	);
 	if (lost) no(`precheck's last run on that tree skipped ${lost.step}, which its run at ${new Date(lost.start).toISOString()} had red; rerun precheck so that step runs`);
@@ -1559,7 +1600,9 @@ function handoff(args: string[]) {
 
 // The merge, through the gate (SKILL.md stage 6): the pull request is open and unheld, its head is the approved tree and
 // close enough to its base, its checks are green, and the owner's own words approve it. Then the settings' merge command.
-const gh = (...a: string[]) => spawnSync("gh", a, { encoding: "utf8", timeout: 30_000 });
+let boundHost: NodeJS.ProcessEnv | undefined;
+const hostEnv = () => boundHost ??= githubEnv(githubTargets(cfg).repository);
+const gh = (...a: string[]) => spawnSync("gh", a, { env: hostEnv(), encoding: "utf8", timeout: 30_000 });
 function approvedPr(pr: string, approved: string) {
 	const view = gh("pr", "view", pr, "--json", "state,isDraft,baseRefName,headRefOid,labels");
 	if (view.status !== 0) refuse(`gh pr view ${pr}: ${(view.stderr || view.error?.message || "").trim()}`);
@@ -1597,9 +1640,17 @@ function passingChecks(pr: string, approved: string) {
 		if (cfg.precheck.ciOnly) refuse("CI only: the approved PR head needs at least one passing hosted check");
 		const tree = git(["rev-parse", `${approved}^{tree}`]);
 		const base = forkPoint(approved);
-		const local = read().findLast(r => r.kind === "precheck" && !r.void && r.tree === tree && r.base === base && r.policy === POLICY.hash);
-		if (!local?.ran || local.red.length || local.skipped.some((s: string) => !s.endsWith("(no unit files)")))
-			refuse("no passing hosted check: run the full local precheck on the approved commit");
+		const runs = read().filter(r => r.kind === "precheck" && !r.void && r.tree === tree && r.base === base && r.policy === POLICY.hash);
+		let local = runs.at(-1);
+		for (let i = runs.length - 1; local?.since !== undefined; i--) {
+			if (local.red.length || local.unattributed || !local.skipped.every((s: string) => s.endsWith("(no unit files)")) || !i || local.since !== runs[i - 1].start) {
+				local = undefined;
+				break;
+			}
+			local = runs[i - 1];
+		}
+		if (!local?.ran || local.red.length || local.unattributed || local.skipped.some((s: string) => !s.endsWith("(no unit files)")))
+			refuse("no passing hosted check: run shepherd precheck --full on the approved commit");
 	}
 	return checks;
 }
@@ -1614,11 +1665,11 @@ function merge(args: string[]) {
 	const checks = passingChecks(pr, approved);
 	const current = gh("pr", "view", pr, "--json", "headRefOid", "--jq", ".headRefOid");
 	if (current.status !== 0 || current.stdout.trim() !== approved) refuse("the PR head changed or could not be verified after checks; ask the owner again");
-	const row = { kind: "merge", pr: +pr, head: approved, words, checks: checks.length, policy: POLICY.hash, start: Date.now() };
+	const row = { kind: "merge", repository: hostEnv().GH_REPO, pr: +pr, head: approved, words, checks: checks.length, policy: POLICY.hash, start: Date.now() };
 	appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 	keep(row);
 	console.log(`Merge: #${pr} at ${approved.slice(0, 10)}, approved on "${words}"; ${checks.length} hosted checks`);
-	process.exit(spawnSync("sh", ["-c", cfg.merge.command.replaceAll("{pr}", pr).replaceAll("{sha}", approved)], { stdio: "inherit" }).status ?? 1);
+	process.exit(spawnSync("sh", ["-c", cfg.merge.command.replaceAll("{pr}", pr).replaceAll("{sha}", approved)], { stdio: "inherit", env: hostEnv() }).status ?? 1);
 }
 
 const [command, ...rest] = process.argv.slice(2);
@@ -1658,7 +1709,8 @@ else if (command === "workspace") {
 			return quote(value);
 		}));
 	console.log(JSON.stringify({ ...values, create: fill(cfg.workspace.create), remove: fill(cfg.workspace.remove) }, null, "\t"));
-} else if (command === "settings") console.log(JSON.stringify({ files: loaded.files, baseRef: BASE, main: REPO, home: HOME, ...cfg }, null, "\t"));
+} else if (command === "hosting") console.log(JSON.stringify(githubTargets(cfg), null, "\t"));
+else if (command === "settings") console.log(JSON.stringify({ files: loaded.files, baseRef: BASE, main: REPO, home: HOME, ...cfg }, null, "\t"));
 else if (command === "merge") merge(rest);
 else if (command === "proceed") proceed(rest);
 else if (command === "close") close(rest);
