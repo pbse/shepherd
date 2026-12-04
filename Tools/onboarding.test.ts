@@ -341,6 +341,41 @@ it("handles help without running checks and remembers the desktop author", () =>
 	expect(fresh.cli("gate", "roster").code).toBe(0);
 });
 
+it("resolves an SSH host alias to the real GitHub host", () => {
+	const p = project();
+	// A second account's alias, an enterprise alias over an ssh:// URL, and a name the SSH configuration does not know.
+	p.executable("ssh", `echo "$*" >>"$SHEPHERD_HOME/ssh-calls"
+for a; do d=$a; done
+case "$d" in
+git@github-work) echo "hostname github.com" ;;
+git@ghe) echo "hostname git.corp.example" ;;
+*) echo "hostname elsewhere" ;;
+esac`);
+	p.run("git", "remote", "add", "origin", "git@github-work:acme/app.git");
+	p.run("git", "remote", "add", "corp", "ssh://git@ghe:2222/acme/app.git");
+	p.run("git", "remote", "add", "other", "git@elsewhere:acme/app.git");
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ tracker: { kind: "github" } }));
+	p.commit();
+	p.run("git", "update-ref", "refs/remotes/origin/main", "HEAD");
+	const hosting = (pushRemote: string) => {
+		mkdirSync(p.home, { recursive: true });
+		writeFileSync(join(p.home, "config.json"), JSON.stringify({ github: { pushRemote } }));
+		return JSON.parse(p.cli("gate", "hosting").out);
+	};
+	expect(hosting("origin")).toMatchObject({ repository: "acme/app", issueRepository: "acme/app", pushRepository: "acme/app" });
+	expect(hosting("corp").pushRepository).toBe("git.corp.example/acme/app");
+	expect(hosting("other").pushRepository).toBe("elsewhere/acme/app");
+	// gh is sent to github.com, where the alias alone would be taken for another host.
+	p.executable("gh", `printf '{"number":7,"url":"https://%s/%s/issues/7","state":"OPEN","labels":[],"assignees":[],"comments":[]}' "$GH_HOST" "$GH_REPO"`);
+	expect(JSON.parse(p.cli("tracker", "issue", "7").out).url).toBe("https://github.com/acme/app/issues/7");
+	// A host that looks like an option is never handed to ssh: its name stays as the remote has it.
+	p.run("git", "remote", "set-url", "other", "git@-oProxyCommand:acme/app.git");
+	expect(hosting("other").pushRepository).toBe("-oproxycommand/acme/app");
+	const calls = readFileSync(join(p.home, "ssh-calls"), "utf8");
+	expect(calls).toContain("-G -p 2222 -- git@ghe");
+	expect(calls).not.toContain("ProxyCommand");
+});
+
 it("reads an upstream issue when gh defaults to the fork", () => {
 	const p = project();
 	p.run("git", "remote", "add", "origin", "git@github.com:writer/demo.git");
