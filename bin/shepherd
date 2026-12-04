@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs one Shepherd tool on Bun or Node, whichever this machine has.
-#   shepherd gate <plan|diff|proceed|record|decide|close|merge|hook|handoff|roster|settings|workspace|cap-report> ...
-#   shepherd precheck [--replay <files>]
+#   shepherd gate <roster|hosting|plan|proceed|diff|record|decide|close|hook|merge|settings|workspace|tree|handoff|clock|review-instruction|cap-report> ...
+#   shepherd precheck [--full | --replay <files>]
 #   shepherd tracker <issue|comment|state|assign|create> ...
 #   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
 #   shepherd doctor            is this machine and repository ready?
@@ -25,7 +25,7 @@ if [ "$#" -eq 2 ]; then
 		case $1 in
 			precheck) printf '%s\n' 'Usage: shepherd precheck [--full | --replay FILE...]' ;;
 			init) printf '%s\n' 'Usage: shepherd init [--force] [--author NAME] [--decider MODEL | --decider-command PROGRAM] [--key-file PATH] [--tracker github|linear] [--accept-reviewers]' ;;
-			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | handoff | clock | cap-report' ;;
+			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | tree | handoff | clock | review-instruction | cap-report' ;;
 			*) usage ;;
 		esac
 		exit 0 ;;

@@ -91,7 +91,7 @@ shepherd doctor
 - For use across repositories, Shepherd can read an existing private env file such as `~/.shepherd/.env`. A custom program can make review decisions. Scripts and desktop agents can pass setup choices as flags. [Setup options](docs/configuration.md#first-install)
 - Run `shepherd doctor` from the repository where you want to use Shepherd. In a desktop agent, use `shepherd doctor --author codex` or your configured author name.
 
-**You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. `git` and the GitHub CLI (`gh`), signed in. At least one reviewer tool from a different model family than the agent you write with (for example Codex if you write with Claude Code).
+**You need:** macOS, Linux or WSL. [Bun](https://bun.sh) or Node 22.6+. Git 2.40 or newer and the GitHub CLI (`gh`), signed in. At least one reviewer tool from a different model family than the agent you write with (for example Codex if you write with Claude Code).
 
 ## Use
 
@@ -129,6 +129,8 @@ Your team can plug an existing skill into pickup, plan, implementation, diff rev
 You can also add a reviewer program or use your own decision command. [Configuration reference](docs/configuration.md)
 
 For steps only your repository has (a generator to rerun, a migration a person applies, a merge queue), add a `SHEPHERD.md` at its root.
+
+By default a run must match the newest Shepherd on its upstream's default branch. To stay on a release your team has vetted, pin it with `{"skill": {"ref": "<tag or commit>"}}`. [Pin a Shepherd version](docs/configuration.md#pin-a-shepherd-version)
 
 ## Defaults
 

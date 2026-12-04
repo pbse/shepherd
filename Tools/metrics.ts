@@ -12,10 +12,21 @@ import { median, summarize } from "./roster.ts";
 let hostEnv: NodeJS.ProcessEnv | undefined;
 const sh = (cmd: string, args: string[]) => spawnSync(cmd, args, { env: hostEnv, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
 process.chdir(sh("git", ["rev-parse", "--show-toplevel"]).stdout.trim());
-const config = loadConfig().config;
-const { precheck } = config;
-hostEnv = githubEnv(githubTargets(config).repository);
-const REPO = hostEnv.GH_REPO!.split("/").slice(-2).join("/");
+// A settings or destination problem is one line with its fix, like the gate's refusals.
+const fail = (error: unknown): never => {
+	console.error(`metrics: ${error instanceof Error ? error.message : error}`);
+	process.exit(1);
+};
+const { precheck, target } = (() => {
+	try {
+		const config = loadConfig().config;
+		return { precheck: config.precheck, target: githubEnv(githubTargets(config).repository) };
+	} catch (error) {
+		return fail(error);
+	}
+})();
+hostEnv = target;
+const REPO = target.GH_REPO!.split("/").slice(-2).join("/");
 if (!REPO) throw new Error("gh could not name this repository; run it inside one, signed in");
 const DAY = 86_400_000;
 // The CI workflow and its test jobs (settings: precheck.tests.history), and the CI steps precheck also runs: a precheck
@@ -91,7 +102,7 @@ async function firstAttempt(pr: Pr): Promise<First | null> {
 	const path = `repos/${REPO}/actions/runs?branch=${encodeURIComponent(pr.headRefName)}&event=pull_request&per_page=100`;
 	const page = await gh([path]);
 	// Runs come newest first, so a branch with more than 100 runs needs every page to find its first one.
-	// Seen: #7319's branch has 107 runs, and page 1 alone picks its second run (red) instead of its first (green).
+	// Page 1 alone would pick a later run of such a branch in place of its first.
 	const runs =
 		page.total_count > 100
 			? (await paged(path, ".workflow_runs[]", page.total_count)).map((line) => JSON.parse(line))
@@ -125,7 +136,7 @@ const classOf = (pr: Pr) => {
 	if (!first?.conclusion) return "no-run";
 	return first.conclusion === "success" ? "green" : first.conclusion === "failure" ? "red" : first.conclusion;
 };
-// Rounded per PR to 0.1 min before any median, as the investigation baseline (baseline2.py) did.
+// Rounded per PR to 0.1 min before any median.
 const minutes = (pr: Pr) => Math.round((Date.parse(pr.mergedAt) - Date.parse(pr.createdAt)) / 6_000) / 10;
 const commitsAfterOpen = (pr: Pr) =>
 	pr.commits.nodes.filter(

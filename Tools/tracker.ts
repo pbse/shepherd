@@ -21,9 +21,15 @@ const flag = (name: string) => (rest.includes(name) ? rest[rest.indexOf(name) + 
 const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" });
 if (top.status !== 0) die("run it inside the repository");
 process.chdir(top.stdout.trim());
-const config = loadConfig().config;
-const { tracker } = config;
-const target = tracker.kind === "github" ? githubEnv(githubTargets(config).issueRepository) : undefined;
+// A settings or destination problem is one line with its fix, like the gate's refusals.
+const { tracker, target } = (() => {
+	try {
+		const config = loadConfig().config;
+		return { tracker: config.tracker, target: config.tracker.kind === "github" ? githubEnv(githubTargets(config).issueRepository) : undefined };
+	} catch (error) {
+		return die(error instanceof Error ? error.message : String(error));
+	}
+})();
 const body = (file: string | undefined) => (file && existsSync(file) ? readFileSync(file, "utf8") : die(`no body file ${file ?? ""}`));
 const stateName = (key: string) => tracker.states[key as keyof typeof tracker.states] ?? die("the state is started, review or done");
 
@@ -137,4 +143,9 @@ const commands: Record<string, () => Promise<void>> = {
 		console.log(`${made.issueCreate.issue.identifier} ${made.issueCreate.issue.url}`);
 	},
 };
-await (commands[verb] ?? (() => die("usage: tracker.ts <issue|comment|state|assign|create> ...")))();
+try {
+	await (commands[verb] ?? (() => die("usage: tracker.ts <issue|comment|state|assign|create> ...")))();
+} catch (error) {
+	// A failed request (no network, a timeout) names itself, without a stack trace.
+	die(error instanceof Error ? error.message : String(error));
+}

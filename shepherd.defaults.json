@@ -98,7 +98,7 @@
 		}
 	},
 	"workspace": {
-		"create": "git worktree add -b {branch} {path} {baseRef}",
+		"create": "git worktree add --no-track -b {branch} {path} {baseRef}",
 		"remove": "git worktree remove {path} && git branch -D {branch}"
 	},
 	"precheck": {

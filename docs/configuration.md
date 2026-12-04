@@ -3,7 +3,7 @@
 Settings merge in this order, each a subset of the same JSON shape:
 
 1. `shepherd.defaults.json` in this repository, the defaults;
-2. `shepherd.config.json` at your repository's root, **as your base branch has it at the fork point**. Commit it to the base branch; an edit in a feature branch is reviewed like any other change and takes effect once merged. The base branch itself is found from your own file, else from the remote's default branch, never from the working copy;
+2. `shepherd.config.json` at your repository's root, **as your base branch has it at the fork point**. Commit it to the base branch; an edit in a feature branch is reviewed like any other change and takes effect once merged. The base branch itself is found from your own file, else from the remote's default branch, never from the working copy. A checkout made with `git init` rather than `git clone` may not have recorded that default branch: `git remote set-head origin -a` records it;
 3. `~/.shepherd/config.json`, your explicit personal overrides.
 
 If the repository has no team file, step 2 uses the machine suggestions in `~/.shepherd/machine.json`. Even an empty team file selects the shipped team defaults. `shepherd init --force` refreshes only the machine file. Older versions wrote suggestions into the personal file. Review that file once after upgrading and remove any overrides you no longer want.
@@ -42,7 +42,8 @@ The installer, doctor and runtime read the named credential from the process env
 | `simplify` | Ponytail | The simplicity pass each round requires; `null` turns it off. |
 | `tracker` | Linear | `kind`: `linear` or `github`; `states`: your names for started, review and done. |
 | `github` | Base Git remote | `repository` identifies the GitHub PR repository when the remote cannot identify it. `issueRepository` defaults to it. Use `owner/repo` or `host/owner/repo`. `pushRemote` defaults to `remote.pushDefault` or the base remote. `shepherd gate hosting` prints the resolved targets. |
-| `workspace` | `git worktree` | `create` and `remove` commands, with `{name}`, `{branch}`, `{path}`, `{baseRef}`, `{main}`. Add your install step here, for example `... && cd {path} && npm ci`. |
+| `skill` | unset | `ref`: the Shepherd revision every run must be, a tag or a full commit of Shepherd's own repository. Unset, a run must match the default branch of Shepherd's upstream. See [Pin a Shepherd version](#pin-a-shepherd-version). |
+| `workspace` | `git worktree` | `create` and `remove` commands, with `{name}`, `{branch}`, `{path}`, `{baseRef}`, `{main}`. Add your install step here, for example `... && cd {path} && npm ci`. The default creates the branch with `--no-track`, so it never takes the base branch as its upstream and a bare `git push` cannot target the base. Keep that flag in your own command. |
 | `precheck` | package test script when available | Local checks beside diff review. Configure `steps` or `tests` for any stack. Set `ciOnly: true` to require a passing hosted check at merge. |
 | `testFiles`, `generated` | TypeScript test files, none | What may change after review without a new round. `"testFiles": []` sends every later change back to review. |
 | `merge` | `gh pr merge --squash`, 10 | `command`, with `{pr}` and `{sha}`; `maxBehind`: how many commits behind the base an approved head may be (`null` for no limit). |
@@ -157,6 +158,18 @@ The default merges with `gh pr merge {pr} --squash --match-head-commit {sha}`, w
 
 Put repository-specific steps in `SHEPHERD.md` at your repository's root: the generator to rerun after certain edits, a migration only a person applies, a hook's quirks, how your merge queue reports. It can add steps and stops, never remove a gate.
 
+## Pin a Shepherd version
+
+By default the gate runs only a Shepherd whose contents match the default branch of its upstream, and each round fetches that upstream to check. A new commit there stops a run until the install is updated (`git pull --ff-only`), or the owner allows `--stale-ok`, which the records show.
+
+To stay on a release your team has vetted, name it in the team file or your own:
+
+```json
+{ "skill": { "ref": "v1.4.0" } }
+```
+
+`ref` is a tag or a full commit of Shepherd's own repository. Every run must then be exactly that revision: check it out in the install (`git -C "$HOME/shepherd" checkout v1.4.0`). A pinned revision that is already present needs no fetch. The pin is part of the policy, each pull request's `Reviewers:` line names it, and an install that is not a git checkout is refused, since it cannot show its revision. `"skill": null` in a later file removes the pin.
+
 ## Trust
 
 Settings run commands: reviewer seats, the decider, precheck steps, the worktree and merge commands. A repository's `shepherd.config.json` is trusted the way its `package.json` scripts are, so run Shepherd only in repositories you trust. Reviewers run with your shell's environment (never the worktree's `.env`), read-only where their CLI supports it.
@@ -172,6 +185,7 @@ Everything runs through `shepherd`, on Bun or Node (set `SHEPHERD_RUNTIME=node` 
 | `shepherd precheck --full` | Run all configured steps and the whole unit suite without the incremental selector, within the normal time budget. |
 | `shepherd doctor`, `shepherd init` | Check this machine and repository; write first settings. |
 | `shepherd gate roster`, `settings`, `workspace <name>` | Who reviews and decides; the settings in force; a worktree's commands. |
+| `shepherd gate tree` | The `<merge-base>/<tree>` a round on the worktree as it stands would record, for the simplicity line. |
 | `shepherd gate hook <stage> [--pr <number>]` | The next team skill or a completion marker. Supply the PR for CI and merge. |
 | `shepherd gate plan\|diff <manifest> --author <name>` | One review round. |
 | `shepherd gate proceed` | Record the plan decision: a pass, or the owner's override. |

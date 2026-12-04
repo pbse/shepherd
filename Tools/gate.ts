@@ -11,6 +11,7 @@
 //   gate.ts cap-report
 //   gate.ts settings                                    the settings in force, as JSON
 //   gate.ts workspace <name>                            the worktree's path, branch and its create and remove commands
+//   gate.ts tree                                        <merge-base>/<tree> of the worktree as it stands, for the simplicity line
 // Who reviews, who may author, who decides and when, the plan bar, the base branch and the paths all come from the
 // settings (config.ts; README, Configuration).
 // A round (run it in the background) exits 0 when every seat answered, 1 when a seat failed, 2 when void or refused;
@@ -53,6 +54,7 @@ import {
 	countedRounds,
 	failedAnyway,
 	changedNames,
+	clipDiff,
 	matcher,
 	orderHits,
 	COUNT,
@@ -99,12 +101,20 @@ function refuse(why: string): never {
 // Bun would load the worktree's .env, and every seat inherits this process's environment.
 if (process.versions.bun && !process.execArgv.includes("--no-env-file")) refuse("run it through bin/shepherd (or as `bun --no-env-file .../gate.ts`), so no seat inherits the worktree's .env");
 function git(args: string[], opts: { env?: NodeJS.ProcessEnv; timeout?: number } = {}): string {
-	const r = spawnSync("git", args, { encoding: "utf8", ...opts });
+	// A large diff or listing must not fail the command at the default 1 MiB buffer.
+	const r = spawnSync("git", args, { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, ...opts });
 	if (r.status !== 0) refuse(`git ${args.join(" ")}: ${r.stderr?.trim() || r.error}`);
 	return r.stdout.trim();
 }
 const flag = (args: string[], name: string) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
-const short = (hashes: string[]) => hashes.map((h) => h.slice(0, 10) || "none").join("/");
+// Object IDs are shortened; a label such as "unversioned" is shown whole.
+const short = (hashes: string[]) => hashes.map((h) => (/^[0-9a-f]{40,}$/.test(h) ? h.slice(0, 10) : h) || "none").join("/");
+// A commit that holds one tree, for the commands that take commits: `git merge-tree --merge-base` accepts trees only
+// from Git 2.45. Fixed dates give the same commit for the same tree, and no git identity is needed.
+const commitOf = (tree: string) =>
+	git(["-c", "user.name=Shepherd", "-c", "user.email=shepherd@localhost", "commit-tree", tree, "-m", "shepherd replay"], {
+		env: { ...process.env, GIT_AUTHOR_DATE: "@0 +0000", GIT_COMMITTER_DATE: "@0 +0000" },
+	});
 process.chdir(git(["rev-parse", "--show-toplevel"]));
 // The settings, read once: who reviews and decides, the base branch, the paths (config.ts).
 const loaded = (() => {
@@ -220,24 +230,39 @@ function hook(args: string[]) {
 // The Shepherd contents this gate executes (uncommitted edits included) against its upstream's default branch: a stale
 // install would run rules and a roster the published skill no longer has. An install with no upstream is only named.
 function skillIdentity(args: string[]) {
+	// A team that vets one release pins it (settings: skill.ref, a tag or a commit of Shepherd's own repository). The
+	// install must then be exactly that revision, whatever its upstream's default branch has since gained.
+	const pin = cfg.skill?.ref;
 	const top = spawnSync("git", ["-C", SKILL_DIR, "rev-parse", "--show-toplevel"], { encoding: "utf8" });
+	if (top.status !== 0 && pin) refuse(`the settings pin Shepherd to ${pin} (skill.ref), and ${SKILL_DIR} is not a git checkout that can show its revision; install Shepherd by cloning it`);
 	if (top.status !== 0) return { ran: ["unversioned"], main: [] as string[], stale: false };
 	const root = top.stdout.trim();
 	// Standalone, the skill is its repository's root; vendored into another repository, it is a folder of it.
 	const rel = spawnSync("git", ["-C", SKILL_DIR, "rev-parse", "--show-prefix"], { encoding: "utf8" }).stdout.trim().replace(/\/$/, "") || ".";
 	const at = (rev: string) => (rel === "." ? `${rev}^{tree}` : `${rev}:${rel}`);
 	const ran = [git(["-C", root, "rev-parse", at(fingerprint(root, [rel]))])];
-	if (spawnSync("git", ["-C", root, "remote", "get-url", "origin"]).status !== 0) return { ran, main: [] as string[], stale: false };
-	const named = spawnSync("git", ["-C", root, "rev-parse", "--abbrev-ref", "origin/HEAD"], { encoding: "utf8" });
-	const upstream = named.status === 0 ? named.stdout.trim() : "origin/main";
-	if (spawnSync("git", ["-C", root, "fetch", "-q", "origin"], { timeout: 60_000 }).status !== 0)
-		console.error(`gate: warning: could not fetch Shepherd's upstream; comparing with the last fetched ${upstream}`);
+	const origin = spawnSync("git", ["-C", root, "remote", "get-url", "origin"]).status === 0;
+	if (!origin && !pin) return { ran, main: [] as string[], stale: false };
+	let upstream: string;
+	if (pin) {
+		// A pinned revision that is already here needs no network; one that is missing is fetched once.
+		const present = () => spawnSync("git", ["-C", root, "rev-parse", "--verify", "-q", `${pin}^{commit}`]).status === 0;
+		if (!present() && origin) spawnSync("git", ["-C", root, "fetch", "-q", "--tags", "origin"], { timeout: 60_000 });
+		if (!present()) refuse(`the settings pin Shepherd to ${pin} (skill.ref), which ${root} does not have; fetch it with: git -C ${root} fetch --tags origin`);
+		upstream = pin;
+	} else {
+		const named = spawnSync("git", ["-C", root, "rev-parse", "--abbrev-ref", "origin/HEAD"], { encoding: "utf8" });
+		upstream = named.status === 0 ? named.stdout.trim() : "origin/main";
+		if (spawnSync("git", ["-C", root, "fetch", "-q", "origin"], { timeout: 60_000 }).status !== 0)
+			console.error(`gate: warning: could not fetch Shepherd's upstream; comparing with the last fetched ${upstream}`);
+	}
 	const main = [spawnSync("git", ["-C", root, "rev-parse", at(upstream)], { encoding: "utf8" }).stdout.trim()];
 	const stale = ran[0] !== main[0];
 	if (stale && !args.includes("--stale-ok"))
 		refuse(
 			`Shepherd in ${join(root, rel)} (${short(ran)}) differs from ${upstream} (${short(main)}). ` +
-				`Update it with: git -C ${root} pull --ff-only. To run it anyway, recorded as stale, pass --stale-ok.`,
+				(pin ? `The settings pin that revision (skill.ref). Check it out with: git -C ${root} checkout ${pin}. ` : `Update it with: git -C ${root} pull --ff-only. `) +
+				"To run it anyway, recorded as stale, pass --stale-ok.",
 		);
 	if (stale) console.error(`gate: warning: running Shepherd ${short(ran)}, which differs from ${upstream} ${short(main)} (--stale-ok)`);
 	return { ran, main, stale };
@@ -526,7 +551,7 @@ function deltaInput(stage: string, base: string, tree: string) {
 	if (!prev) refuse(`--delta needs a counted ${stage} round to build from; run a full round`);
 	let from: string = prev.tree;
 	if (prev.base !== base) {
-		const r = spawnSync("git", ["merge-tree", "--write-tree", `--merge-base=${prev.base}^{tree}`, `${base}^{tree}`, prev.tree], { encoding: "utf8" });
+		const r = spawnSync("git", ["merge-tree", "--write-tree", `--merge-base=${prev.base}`, base, commitOf(prev.tree)], { encoding: "utf8" });
 		if (r.status !== 0) refuse(`${stage} run ${prev.run}'s tree does not replay onto fork point ${base.slice(0, 10)}; run a full round`);
 		from = r.stdout.split("\n")[0];
 	}
@@ -558,7 +583,9 @@ function deltaInput(stage: string, base: string, tree: string) {
 	const checks = check
 		? `precheck on ${check.tree === tree ? "this tree" : `the reviewed tree (fork point ${String(check.base).slice(0, 10)})`} ${String(check.tree).slice(0, 10)}: red ${(check.red ?? []).join("; ") || "none"}; skipped ${(check.skipped ?? []).join("; ") || "none"}`
 		: "no precheck receipt on this or the reviewed tree yet";
-	const CAP = 400;
+	// Bounded by lines and by size: one changed line of a fixture or a bundle can be megabytes, and the prompt is one
+	// command-line argument to some reviewer CLIs.
+	const shown = clipDiff(patch, 400, 1000, 64_000);
 	const text = [
 		`## Delta input (built by gate.ts from ${stage} run ${prev.run}, tree ${prev.tree.slice(0, 10)}${from === prev.tree ? "" : `, replayed onto ${base.slice(0, 10)}`})`,
 		"Read this input and the code it names. Read further only to check a caller or an assumption you name in your answer.",
@@ -567,8 +594,10 @@ function deltaInput(stage: string, base: string, tree: string) {
 		"### What changed",
 		git(["diff", "--stat", "--no-renames", from, tree]) || "nothing",
 		"```diff",
-		...patch.slice(0, CAP),
-		...(patch.length > CAP ? [`… ${patch.length - CAP} more diff lines: git diff ${from.slice(0, 10)} ${tree.slice(0, 10)}`] : []),
+		...shown.lines,
+		...(shown.more || shown.clipped
+			? [`… ${[shown.more ? `${shown.more} more diff lines` : "", shown.clipped ? `${shown.clipped} long lines cut short` : ""].filter(Boolean).join(", ")}: git diff ${from.slice(0, 10)} ${tree.slice(0, 10)}`]
+			: []),
 		"```",
 		`New files: ${added.join(", ") || "none"}`,
 		...(stage === "plan" ? [] : ["### Callers", ...(callers.length ? callers : ["none named"])]),
@@ -1375,7 +1404,7 @@ function record(args: string[]) {
 	const skill = all.filter((r) => r.kind === "gate" && r.skill).at(-1)?.skill;
 	const stale = all.filter((r) => r.kind === "gate" && r.skill?.stale).length;
 	const version = skill
-		? `; Shepherd ${short(skill.ran)}${skill.stale ? ` stale (upstream ${short(skill.main)})` : ""}${stale ? `, ${stale} stale round${stale === 1 ? "" : "s"}` : ""}`
+		? `; Shepherd ${short(skill.ran)}${cfg.skill ? ` pinned to ${cfg.skill.ref}` : ""}${skill.stale ? ` stale (upstream ${short(skill.main)})` : ""}${stale ? `, ${stale} stale round${stale === 1 ? "" : "s"}` : ""}`
 		: "";
 	console.log(`Reviewers: plan ${models("plan")}; diff ${models("diff")}${version}`);
 	// The policy the rounds ran under, and how it differs from the shipped defaults, so a weaker one is seen in the PR.
@@ -1479,7 +1508,7 @@ function record(args: string[]) {
 	if (binding && !splitMatches(binding, fork, candidate)) no("the split plan or policy changed; rebind the decided plan or run a plan review");
 	// After a rebase the reviewed change must replay onto the new fork point to exactly the candidate's tree.
 	const replay = () =>
-		spawnSync("git", ["merge-tree", "--write-tree", "--name-only", `--merge-base=${round.base}^{tree}`, `${fork}^{tree}`, reviewed], {
+		spawnSync("git", ["merge-tree", "--write-tree", "--name-only", `--merge-base=${round.base}`, fork, commitOf(reviewed)], {
 			encoding: "utf8",
 		});
 	const replayed = fork === round.base ? undefined : replay();
@@ -1565,7 +1594,8 @@ function handoff(args: string[]) {
 				const lines = blockingLines(savedReview(last, s) ?? "");
 				if (!lines.length && capRuns(all, last.stage, perStage(cfg.decision.after, last.stage))?.at(-1) === last.run) return [`- ${s.seat}: review unavailable. Restore the saved copy or request a full reread on the unchanged tree.`];
 				if (!lines.length) refuse(`${last.stage} run ${last.run}'s ${s.seat} seat failed and its review cannot be read (${review ?? "no review"}); rerun the round so the handoff can name what is open`);
-				return lines.map((l: string) => `- ${s.seat}: ${l.trim().slice(0, 200)} (${review})`);
+				// The comment is posted to the ticket: the review is named by its file, never by this machine's path.
+				return lines.map((l: string) => `- ${s.seat}: ${l.trim().slice(0, 200)} (${review ? basename(review) : "no review"})`);
 			});
 	const sha = issue.description ? createHash("sha256").update(issue.description).digest("hex").slice(0, 10) : "";
 	// Exactly as Git reports it: the git helper trims, and a branch name may end in whitespace.
@@ -1584,7 +1614,7 @@ function handoff(args: string[]) {
 			`Shepherd handoff for ${issue.identifier}`,
 			"",
 			`Issue: ${issue.state?.name}, description sha256 ${sha}`,
-			`Worktree: ${process.cwd()}, branch ${branch}, HEAD ${git(["rev-parse", "HEAD"]).slice(0, 10)}, index tree ${git(["write-tree"]).slice(0, 10)}, working tree ${tree.slice(0, 10)}`,
+			`Worktree: ${basename(process.cwd())}, branch ${branch}, HEAD ${git(["rev-parse", "HEAD"]).slice(0, 10)}, index tree ${git(["write-tree"]).slice(0, 10)}, working tree ${tree.slice(0, 10)}`,
 			`Plan: ${plan}, blob ${blob}`,
 			"Criteria:",
 			criteria,
@@ -1601,7 +1631,13 @@ function handoff(args: string[]) {
 // The merge, through the gate (SKILL.md stage 6): the pull request is open and unheld, its head is the approved tree and
 // close enough to its base, its checks are green, and the owner's own words approve it. Then the settings' merge command.
 let boundHost: NodeJS.ProcessEnv | undefined;
-const hostEnv = () => boundHost ??= githubEnv(githubTargets(cfg).repository);
+const hostEnv = () => {
+	try {
+		return (boundHost ??= githubEnv(githubTargets(cfg).repository));
+	} catch (error) {
+		return refuse(error instanceof Error ? error.message : String(error));
+	}
+};
 const gh = (...a: string[]) => spawnSync("gh", a, { env: hostEnv(), encoding: "utf8", timeout: 30_000 });
 function approvedPr(pr: string, approved: string) {
 	const view = gh("pr", "view", pr, "--json", "state,isDraft,baseRefName,headRefOid,labels");
@@ -1709,7 +1745,15 @@ else if (command === "workspace") {
 			return quote(value);
 		}));
 	console.log(JSON.stringify({ ...values, create: fill(cfg.workspace.create), remove: fill(cfg.workspace.remove) }, null, "\t"));
-} else if (command === "hosting") console.log(JSON.stringify(githubTargets(cfg), null, "\t"));
+} else if (command === "hosting") {
+	try {
+		console.log(JSON.stringify(githubTargets(cfg), null, "\t"));
+	} catch (error) {
+		refuse(error instanceof Error ? error.message : String(error));
+	}
+}
+// What a round on the worktree as it stands would be stamped with: the simplicity line's `<merge-base>/<tree>`.
+else if (command === "tree") console.log(`${forkPoint().slice(0, 10)}/${fingerprint().slice(0, 10)}`);
 else if (command === "settings") console.log(JSON.stringify({ files: loaded.files, baseRef: BASE, main: REPO, home: HOME, ...cfg }, null, "\t"));
 else if (command === "merge") merge(rest);
 else if (command === "proceed") proceed(rest);

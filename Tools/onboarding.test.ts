@@ -202,6 +202,25 @@ it("finds the Jev credential file outside the repository and reports when it is 
 	expect(ready).not.toContain("fixture-only");
 });
 
+it("says how to record the remote's default branch when the base cannot be found", () => {
+	const p = project();
+	p.run("git", "branch", "-m", "develop");
+	writeFileSync(join(p.root, "shepherd.config.json"), JSON.stringify({ base: "develop" }));
+	p.commit();
+	p.run("git", "remote", "add", "origin", p.root);
+	p.run("git", "update-ref", "refs/remotes/origin/develop", "HEAD");
+	// Nothing records the remote's default branch, so the team file that names the base cannot be read yet.
+	const refused = p.cli("gate", "settings").out;
+	expect(refused).toContain("the base branch origin/main does not exist here");
+	expect(refused).toContain("git remote set-head origin -a");
+	// A failed settings read is one line from every tool, never a stack trace.
+	const tracker = p.cli("tracker", "issue", "1");
+	expect(tracker.out).toContain("tracker: the base branch origin/main does not exist here");
+	expect(tracker.out).not.toContain("    at ");
+	p.run("git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop");
+	expect(JSON.parse(p.cli("gate", "settings").out).baseRef).toBe("origin/develop");
+});
+
 it("uses the team's package manager and refuses to infer checks from an empty test or unrelated history", () => {
 	const p = project();
 	const pkg = join(p.root, "package.json");
