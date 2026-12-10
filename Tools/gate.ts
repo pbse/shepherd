@@ -812,17 +812,13 @@ function clockEvent([delivery, event, id, reason, ...extra]: string[]) {
 	if (event === "asked" && reason === "repair") {
 		const worktrees = git(["worktree", "list", "--porcelain", "-z"]).split("\0")
 			.filter(field => field.startsWith("worktree ")).map(field => field.slice(9)).filter(path => basename(path) === delivery);
-		if (!worktrees.length && !currentReviewRoute(history().filter(r => r.repo === REPO && r.worktree === delivery))) {
-			observe(delivery, { kind: "clock", event, id, reason });
-			return;
-		}
 		if (worktrees.length !== 1) refuse("use the unique active ticket worktree name for a repair question");
 		if (basename(process.cwd()) !== delivery) {
 			const result = spawnSync(SELF[0], [...SELF.slice(1), "clock", delivery, event, id, reason], { cwd: worktrees[0], stdio: "inherit" });
 			process.exit(result.status ?? 2);
 		}
 		const route = currentReviewRoute(read());
-		if (route && !route.owner) refuse(route.next);
+		if (!route?.owner) refuse(route?.next ?? "no review has referred a repair to the owner");
 	}
 	observe(delivery, { kind: "clock", event, id, reason });
 }
@@ -1496,9 +1492,9 @@ function prException(words: string[]) {
 	const plan = rows.findLast(r => r.kind === "decision");
 	const tree = fingerprint();
 	if (!round || round.void || round.cancelled || !round.seats.some((s: any) => s.verdict === "FAIL") ||
-		!plan || plan.start !== round.decision || tree !== git(["write-tree"]))
+		!plan || plan.start !== round.decision || round.base !== forkPoint() || tree !== git(["write-tree"]))
 		refuse("stage the exact candidate and use the current failed diff round for the PR exception");
-	const row = { kind: "pr-exception", run: round.run, failed: round.start, tree, words: words[0], start: Date.now() };
+	const row = { kind: "pr-exception", run: round.run, failed: round.start, base: round.base, tree, words: words[0], start: Date.now() };
 	appendFileSync(receipts, JSON.stringify(row) + "\n");
 	keep(row);
 	console.log("Recorded an owner exception for opening this PR only.");
@@ -1560,7 +1556,7 @@ function record(args: string[]) {
 	for (const d of new Map(rounds.filter((r) => r.rule7).map((r) => [r.rule7.on, r.rule7])).values()) console.log(`Rule 7: diff run ${d.on}: ${d.text}`);
 	const lastDiff = all.filter((r) => r.kind === "gate" && r.stage === "diff" && !r.void).at(-1);
 	const exception = all.findLast(r => r.kind === "pr-exception" && r.failed === lastDiff?.start);
-	if (exception && exception.tree === (head ? git(["rev-parse", `${head}^{tree}`]) : git(["write-tree"])))
+	if (exception && exception.base === forkPoint(head ?? "HEAD") && exception.tree === (head ? git(["rev-parse", `${head}^{tree}`]) : git(["write-tree"])))
 		console.log(`PR-only owner exception: diff run ${exception.run}, tree ${exception.tree}; ${exception.words}`);
 	const closed = all.filter((r) => r.kind === "close" && r.run === lastDiff?.run).at(-1);
 	if (closed) console.log(closedLines(closed));

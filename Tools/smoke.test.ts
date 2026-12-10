@@ -150,7 +150,8 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(mismatch.code).toBe(2);
 	expect(mismatch.out).toContain('a 1 neighbor: expected "hello Lin", observed "wrong name"');
 	expect(gate("clock gh-1-demo asked 12 repair").code).toBe(2);
-	expect(gate("clock ABC-99-pickup asked 1 repair").code).toBe(0);
+	expect(gate("clock ABC-99-pickup asked 1 repair").code).toBe(2);
+	expect(gate("clock ABC-99-pickup asked 1 permission").code).toBe(0);
 	expect(readFileSync(join(root, "home/history.jsonl"), "utf8")).not.toContain("wrong name");
 	// Re-read the result emitted by a separate repair probe. The reviewed tree stays fixed.
 	const probe = join(fake, "greet-probe.cjs");
