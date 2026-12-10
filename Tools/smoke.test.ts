@@ -317,3 +317,87 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(launch("--more-rounds", "one checked repair").status).toBe(2);
 	expect(launch("--more-rounds", "read the same plan again", "--reread").status).toBe(2);
 }, 120_000);
+
+it("hands settled evidence to the diff and reviews a changed target branch", () => {
+	const project = join(root, "evidence");
+	const upstream = join(root, "target.git");
+	const home = join(root, "evidence-home");
+	mkdirSync(project);
+	mkdirSync(fake, { recursive: true });
+	mkdirSync(home);
+	const run = (program: string, args: string[]) => {
+		const r = spawnSync(program, args, { cwd: project, env: { ...env, SHEPHERD_HOME: home }, encoding: "utf8" });
+		return { code: r.status, out: r.stdout + r.stderr };
+	};
+	const git = (...args: string[]) => {
+		const result = run("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+		expect(result.code, result.out).toBe(0);
+		return result.out.trim();
+	};
+	const gate = (...args: string[]) => run(shepherd, ["gate", ...args]);
+	const review = (stage: string, ...args: string[]) => gate(stage, ".shepherd/tmp/input", "--author", "claude", "--stale-ok", ...args);
+	git("init", "-q", "-b", "release");
+	writeFileSync(join(home, "config.json"), JSON.stringify({ base: "release", remote: "team" }));
+	writeFileSync(join(project, "shepherd.config.json"), JSON.stringify({
+		...settings, hooks: {}, precheck: { steps: [{ name: "source", run: "test -s reader.ts" }] }, plansDir: "proposals",
+		decision: { ...settings.decision, by: { command: ["sh", "-c", 'cat >/dev/null; echo \'{"action":"implement","reason":"the diff can verify the settled behavior"}\''] } },
+	}));
+	writeFileSync(join(project, "reader.ts"), "export const count = 1;\n");
+	git("add", "."); git("commit", "-qm", "base");
+	git("clone", "--bare", ".", upstream);
+	git("remote", "add", "team", upstream); git("fetch", "team"); git("checkout", "-qb", "feature");
+	mkdirSync(join(project, "proposals"));
+	mkdirSync(join(project, ".shepherd/tmp"), { recursive: true });
+	writeFileSync(join(project, ".shepherd/tmp/input"), "Inspect the recorded count.");
+	writeFileSync(join(project, "proposals/demo.md"), "# Plan\n\n## Acceptance criteria\nKeep the recorded count.\n\n## Readback\nreader.ts:1 — Example team — 2030-02-28\n");
+	const limitation = [{ stage: "post-release", detail: "read the released count", source: "reader.ts:1", owner: "Example team", due: "2030-02-28" }];
+	seat("a", PLAN_PASS.replace("Could not verify: none", "Could not verify: " + JSON.stringify(limitation))
+		.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: Check the recorded count in the diff, reader.ts:1\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL"));
+	seat("b", PLAN_PASS);
+	expect(review("plan").code).toBe(0);
+	expect(review("plan").code).toBe(0);
+	const packet = JSON.parse(gate("decide", "plan").out);
+	packet.previous = "The plan identifies the source of the count.";
+	const item = packet.findings["a 1"];
+	Object.assign(item, { kind: "diff-proof", evidence: "The plan names the counter.", next: "Read the counter in the diff." });
+	delete item.checks;
+	writeFileSync(join(project, ".shepherd/tmp/evidence.json"), JSON.stringify(packet));
+	const decide = gate("decide", "plan", ".shepherd/tmp/evidence.json");
+	expect(decide.out).toContain("implement");
+	expect(gate("proceed", "--cap-decision", "2").code).toBe(0);
+	git("add", "proposals");
+	seat("a", PASS); seat("b", PASS);
+	expect(review("diff").code).toBe(0);
+	git("commit", "-qm", "proposal");
+	const diffPrompt = (round: number) => readFileSync(join(project, ".git/shepherd/diff-" + round + "-prompt.md"), "utf8");
+	expect(diffPrompt(1)).toContain("read the released count");
+	expect(diffPrompt(1)).toContain("wrong operator or release decision");
+	git("checkout", "-q", "release");
+	writeFileSync(join(project, "target.ts"), "export const release = 2;\n");
+	git("add", "target.ts"); git("commit", "-qm", "change target behavior"); git("push", "team", "release");
+	git("checkout", "-q", "feature");
+	// A stale tracking ref ensures the gate actually fetches the configured remote.
+	git("update-ref", "refs/remotes/team/release", "release^");
+	expect(review("diff").out).toContain("--review-on-current-base");
+	git("rebase", "team/release");
+	// A clean replay still qualifies without buying another round.
+	expect(run(shepherd, ["precheck"]).code).toBe(0);
+	const record = gate("record");
+	expect(record.out).toContain("Rebase observation:");
+	expect(record.out).toContain("Approved: diff run 1");
+	expect(review("diff", "--delta").out).toContain("full");
+	expect(review("diff").code).toBe(0);
+	expect(diffPrompt(2)).toContain("Inspect git diff");
+	git("checkout", "-q", "release");
+	mkdirSync(join(project, "proposals"));
+	writeFileSync(join(project, "proposals/other.md"), "# An unrelated plan\\n");
+	git("add", "proposals/other.md"); git("commit", "-qm", "document another proposal"); git("push", "team", "release");
+	git("checkout", "-q", "feature");
+	expect(review("diff", "--delta").code).toBe(0);
+	expect(diffPrompt(3)).toContain("unrelated");
+	expect(diffPrompt(3)).toContain("Delta input");
+	git("remote", "set-url", "team", join(root, "missing.git"));
+	expect(review("diff").code).toBe(2);
+	expect(review("diff", "--review-on-current-base", "--delta").code).toBe(2);
+	expect(review("diff", "--review-on-current-base").code).toBe(0);
+}, 120_000);
