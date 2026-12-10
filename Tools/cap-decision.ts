@@ -7,6 +7,7 @@ import { readKey } from "./config.ts";
 import type { Stage } from "./roster.ts";
 
 const actions = {
+	recheck: "Ask the reviewers once about the one proposed plan passage. Their verdict still decides the diff.",
 	review: "Use the specific checked repair or new evidence. Have the reviewers verify it once.",
 	narrow: "Use a smaller repair or remove unneeded work, then review once. The same promised outcomes still hold.",
 	followup: "Track optional work separately. Review the remaining change once, including any required repair.",
@@ -44,7 +45,7 @@ export function repairCase(issue: string): RepairCase | undefined {
 type Example = { before?: string; input: string; expected: string; observed?: string; result?: { file: string; path: string[] } };
 type Checks = { at?: string; reference: string; original: Example; neighbor: Example };
 type Finding = { issue: string; kind: string; evidence: string; next: string; checks?: Checks; smallerChecks?: Checks };
-function checkProblem(issue: string, pair?: Checks): string | undefined {
+function checkProblem(issue: string, pair?: Checks, wording = false): string | undefined {
 	if (!pair || !short(pair.reference)) return "supply the local check reference";
 	const source = repairCase(issue);
 	if (!source) return "the saved reviewer finding needs one Repair case line";
@@ -55,7 +56,7 @@ function checkProblem(issue: string, pair?: Checks): string | undefined {
 		if (!sample || !short(sample.input)) return `${which}: supply the input`;
 		if (!short(sample.expected)) return `${which}: supply the expected result`;
 		if (!short(sample.observed)) return `${which}: supply the observed result from the check`;
-		if (sample.observed !== sample.expected)
+		if (sample.observed !== sample.expected && (!wording || sample.result || sample.observed === sample.before))
 			return `${which}: expected ${JSON.stringify(sample.expected)}, observed ${JSON.stringify(sample.observed)}`;
 	}
 	if (pair.original.input.trim() === pair.neighbor.input.trim()) return "neighbor: use a different input";
@@ -142,7 +143,7 @@ export function ownerRepairProof(proof: { run: number; findings: CapPacket["find
 
 export type CapOptions = Partial<typeof actions>;
 
-export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean, directory = ".shepherd/tmp"): Partial<typeof actions> {
+export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean, directory = ".shepherd/tmp", wordingAt?: string): Partial<typeof actions> {
 	if (!packet?.promise || !short(packet.previous) || !packet.findings || typeof packet.findings !== "object" ||
 		(packet.smallerFix !== undefined && !short(packet.smallerFix)) || Object.keys(packet).some((k) => !["promise", "previous", "findings", "smallerFix"].includes(k)))
 		throw new Error("Give the promise, what the last repair changed, and the evidence for each finding.");
@@ -154,6 +155,11 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 		return { implement: actions.implement, owner: actions.owner };
 	readResults(packet.findings, directory);
 	const required = items.filter(i => i.kind !== "optional");
+	if (wordingAt !== undefined) {
+		if (stage !== "diff" || !items.every(i => i.kind === "repair" && repairCase(i.issue)?.at === wordingAt && !checkProblem(i.issue, i.checks, true)))
+			throw new Error("Use the saved wording finding and honest observations from both controls. A failing result file needs a repair.");
+		return { recheck: actions.recheck, owner: actions.owner };
+	}
 	if (!required.every(i => checked(i.issue, i.checks))) return { owner: actions.owner };
 	return {
 		...(required.length > 0 && { review: actions.review }),
