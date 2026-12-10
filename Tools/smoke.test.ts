@@ -447,22 +447,23 @@ it("lets the decider buy one exact plan wording recheck without passing the diff
 	}
 	put(proof, JSON.stringify(packet)); put(draft, proposed);
 	const decide = () => gate("decide", "diff", proof, "--plan-text", draft, "--stale-ok");
-	// Reproduce the original readback bug, then compare the actual classifications from the corrected rule.
+	expect(decide().status).toBe(2); // A typed observation cannot replace a control result.
 	const cases = [
-		{ outcome: "skipped", reason: "nothing_to_resume", switchOn: true },
-		{ outcome: "completed", reason: "paused", switchOn: false },
-		{ outcome: "completed", reason: "paused", switchOn: true },
+		{ state: "skipped", switchOn: true, saved: "nothing_to_resume" },
+		{ state: "completed", switchOn: false, saved: "paused" },
+		{ state: "completed", switchOn: true, saved: "paused" },
 	];
-	const controls = (correct: boolean) => cases.map(c => correct && (!c.switchOn || c.reason === "nothing_to_resume") ? "missed" : c.reason === "paused" ? "paused" : "counted");
-	const bad = controls(false), good = controls(true);
-	expect(bad).toEqual(["counted", "paused", "paused"]);
+	const good = cases.map(c => c.state === "completed" && c.switchOn ? c.saved : "missed");
 	expect(good).toEqual(["missed", "missed", "paused"]);
 	for (const item of Object.values(packet.findings) as any[]) {
 		item.checks.original.result = { file: "control.json", path: ["0"] };
-		item.checks.neighbor = { input: "recorded pause later cleared", expected: "Reports the recorded pause.", observed: "Read the job's saved paused disposition." };
+		item.checks.neighbor = { input: "completed with the switch off", expected: "missed", result: { file: "control.json", path: ["1"] } };
 	}
-	put(".shepherd/tmp/control.json", JSON.stringify(bad));
-	put(proof, JSON.stringify(packet)); expect(decide().status).toBe(2);
+	put(proof, JSON.stringify(packet));
+	put(".shepherd/tmp/control.json", JSON.stringify(["counted", "missed", "paused"]));
+	expect(decide().status).toBe(2);
+	put(".shepherd/tmp/control.json", JSON.stringify(["missed", "paused", "paused"]));
+	expect(decide().status).toBe(2);
 	put(".shepherd/tmp/control.json", JSON.stringify(good));
 	put(draft, proposed.replace("finished work", "any work")); expect(decide().status).toBe(2);
 	put(draft, proposed);

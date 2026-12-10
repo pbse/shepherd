@@ -45,7 +45,7 @@ export function repairCase(issue: string): RepairCase | undefined {
 type Example = { before?: string; input: string; expected: string; observed?: string; result?: { file: string; path: string[] } };
 type Checks = { at?: string; reference: string; original: Example; neighbor: Example };
 type Finding = { issue: string; kind: string; evidence: string; next: string; checks?: Checks; smallerChecks?: Checks };
-function checkProblem(issue: string, pair?: Checks, wording = false): string | undefined {
+function checkProblem(issue: string, pair?: Checks): string | undefined {
 	if (!pair || !short(pair.reference)) return "supply the local check reference";
 	const source = repairCase(issue);
 	if (!source) return "the saved reviewer finding needs one Repair case line";
@@ -56,7 +56,7 @@ function checkProblem(issue: string, pair?: Checks, wording = false): string | u
 		if (!sample || !short(sample.input)) return `${which}: supply the input`;
 		if (!short(sample.expected)) return `${which}: supply the expected result`;
 		if (!short(sample.observed)) return `${which}: supply the observed result from the check`;
-		if (sample.observed !== sample.expected && (!wording || sample.result || sample.observed === sample.before))
+		if (sample.observed !== sample.expected)
 			return `${which}: expected ${JSON.stringify(sample.expected)}, observed ${JSON.stringify(sample.observed)}`;
 	}
 	if (pair.original.input.trim() === pair.neighbor.input.trim()) return "neighbor: use a different input";
@@ -156,8 +156,16 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 	readResults(packet.findings, directory);
 	const required = items.filter(i => i.kind !== "optional");
 	if (wordingAt !== undefined) {
-		if (stage !== "diff" || !items.every(i => i.kind === "repair" && repairCase(i.issue)?.at === wordingAt && !checkProblem(i.issue, i.checks, true)))
-			throw new Error("Use the saved wording finding and honest observations from both controls. A failing result file needs a repair.");
+		const verified = items.every(item => {
+			const pair = item.checks;
+			const original = pair?.original?.result;
+			const neighbor = pair?.neighbor?.result;
+			return item.kind === "repair" && repairCase(item.issue)?.at === wordingAt &&
+				original && neighbor && original.file === neighbor.file &&
+				JSON.stringify(original.path) !== JSON.stringify(neighbor.path) && checked(item.issue, pair);
+		});
+		if (stage !== "diff" || !verified)
+			throw new Error("Read the two different control results from one scratch JSON file. Both must match before reviewers can judge the wording.");
 		return { recheck: actions.recheck, owner: actions.owner };
 	}
 	if (!required.every(i => checked(i.issue, i.checks))) return { owner: actions.owner };
