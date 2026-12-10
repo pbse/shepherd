@@ -7,6 +7,7 @@ import { readKey } from "./config.ts";
 import type { Stage } from "./roster.ts";
 
 const actions = {
+	recheck: "Ask the reviewers once about the one proposed plan passage. Their verdict still decides the diff.",
 	review: "Use the specific checked repair or new evidence. Have the reviewers verify it once.",
 	narrow: "Use a smaller repair or remove unneeded work, then review once. The same promised outcomes still hold.",
 	followup: "Track optional work separately. Review the remaining change once, including any required repair.",
@@ -142,7 +143,7 @@ export function ownerRepairProof(proof: { run: number; findings: CapPacket["find
 
 export type CapOptions = Partial<typeof actions>;
 
-export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean, directory = ".shepherd/tmp"): Partial<typeof actions> {
+export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], promise: string, stage: Stage, noImplement: boolean, directory = ".shepherd/tmp", wordingAt?: string): Partial<typeof actions> {
 	if (!packet?.promise || !short(packet.previous) || !packet.findings || typeof packet.findings !== "object" ||
 		(packet.smallerFix !== undefined && !short(packet.smallerFix)) || Object.keys(packet).some((k) => !["promise", "previous", "findings", "smallerFix"].includes(k)))
 		throw new Error("Give the promise, what the last repair changed, and the evidence for each finding.");
@@ -154,6 +155,19 @@ export function capOptions(packet: CapPacket, reviewed: CapPacket["findings"], p
 		return { implement: actions.implement, owner: actions.owner };
 	readResults(packet.findings, directory);
 	const required = items.filter(i => i.kind !== "optional");
+	if (wordingAt !== undefined) {
+		const verified = items.every(item => {
+			const pair = item.checks;
+			const original = pair?.original?.result;
+			const neighbor = pair?.neighbor?.result;
+			return item.kind === "repair" && repairCase(item.issue)?.at === wordingAt &&
+				original && neighbor && original.file === neighbor.file &&
+				JSON.stringify(original.path) !== JSON.stringify(neighbor.path) && checked(item.issue, pair);
+		});
+		if (stage !== "diff" || !verified)
+			throw new Error("Read the two different control results from one scratch JSON file. Both must match before reviewers can judge the wording.");
+		return { recheck: actions.recheck, owner: actions.owner };
+	}
 	if (!required.every(i => checked(i.issue, i.checks))) return { owner: actions.owner };
 	return {
 		...(required.length > 0 && { review: actions.review }),

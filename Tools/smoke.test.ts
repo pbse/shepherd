@@ -150,7 +150,8 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	expect(mismatch.code).toBe(2);
 	expect(mismatch.out).toContain('a 1 neighbor: expected "hello Lin", observed "wrong name"');
 	expect(gate("clock gh-1-demo asked 12 repair").code).toBe(2);
-	expect(gate("clock ABC-99-pickup asked 1 repair").code).toBe(0);
+	expect(gate("clock ABC-99-pickup asked 1 repair").code).toBe(2);
+	expect(gate("clock ABC-99-pickup asked 1 permission").code).toBe(0);
 	expect(readFileSync(join(root, "home/history.jsonl"), "utf8")).not.toContain("wrong name");
 	// Re-read the result emitted by a separate repair probe. The reviewed tree stays fixed.
 	const probe = join(fake, "greet-probe.cjs");
@@ -400,4 +401,87 @@ it("hands settled evidence to the diff and reviews a changed target branch", () 
 	expect(review("diff").code).toBe(2);
 	expect(review("diff", "--review-on-current-base", "--delta").code).toBe(2);
 	expect(review("diff", "--review-on-current-base").code).toBe(0);
+}, 120_000);
+
+it("lets the decider buy one exact plan wording recheck without passing the diff", () => {
+	const project = join(root, "gh-80-wording");
+	const home = join(root, "wording-home");
+	mkdirSync(project); mkdirSync(home); mkdirSync(fake, { recursive: true });
+	const run = (exe: string, ...args: string[]) => {
+		const r = spawnSync(exe, args, { cwd: project, env: { ...env, SHEPHERD_HOME: home }, encoding: "utf8" });
+		return { status: r.status, out: r.stdout + r.stderr };
+	};
+	const git = (...args: string[]) => {
+		const r = run("git", "-c", "user.name=t", "-c", "user.email=t@t", ...args);
+		expect(r.status, r.out).toBe(0);
+	};
+	const gate = (...args: string[]) => run(shepherd, "gate", ...args);
+	const plan = "proposals/result.md";
+	const manifest = ".shepherd/tmp/manifest";
+	const draft = ".shepherd/tmp/proposed.md";
+	const proof = ".shepherd/tmp/packet.json";
+	const original = "# Plan\n## Acceptance criteria\nCount only finished work.\n## Readback\nCompare the current status.\n";
+	const proposed = original.replace("Compare the current status.", "Read the disposition the job recorded.");
+	const put = (file: string, s: string) => writeFileSync(join(project, file), s);
+	const review = (stage: string, ...args: string[]) => gate(stage, manifest, "--author", "claude", "--stale-ok", ...args);
+	const cfg = { ...settings, plansDir: "proposals", hooks: {}, precheck: { steps: [{ name: "file", run: "test -f job.ts" }] },
+		decision: { ...settings.decision, by: { command: ["sh", "-c", `cat >/dev/null; echo '{"action":"recheck","reason":"have both reviewers check the wording"}'`] } } };
+	git("init", "-q", "-b", "main");
+	put("shepherd.config.json", JSON.stringify(cfg)); put("job.ts", "export const check = true;\n");
+	git("add", "."); git("commit", "-qm", "base"); git("checkout", "-qb", "change");
+	mkdirSync(join(project, ".shepherd/tmp"), { recursive: true }); mkdirSync(join(project, "proposals"));
+	put(plan, original); put(manifest, "Review the plan."); seat("a", PLAN_PASS); seat("b", PLAN_PASS);
+	expect(review("plan").status).toBe(0); expect(gate("proceed").status).toBe(0); git("add", plan);
+	const finding = FAIL.replace("greet() drops the name it is given, a.ts:1", "The readback counts a skipped job, proposals/result.md:5")
+		.replace("one name", "job reports skipped with nothing to resume")
+		.replace("greeting", "Plan wording at proposals/result.md:5")
+		.replace('"before":"hello","expected":"hello Ada"', '"before":"counted","expected":"missed"');
+	seat("a", finding); seat("b", finding);
+	expect(review("diff").status).toBe(0);
+	const packet = JSON.parse(gate("decide", "diff").out);
+	packet.previous = "The draft cites the recorded event.";
+	for (const item of Object.values(packet.findings) as any[]) {
+		Object.assign(item, { kind: "repair", evidence: "Compared draft to recorded event", next: "Apply the draft" });
+		item.checks.reference = "read proposed.md alongside the maintained rule";
+		item.checks.original.observed = "The proposed wording names the recorded disposition.";
+		item.checks.neighbor = { input: "skipped job", expected: "missed", observed: "This job has no recorded disposition." };
+	}
+	put(proof, JSON.stringify(packet)); put(draft, proposed);
+	const decide = () => gate("decide", "diff", proof, "--plan-text", draft, "--stale-ok");
+	expect(decide().status).toBe(2); // A typed observation cannot replace a control result.
+	const cases = [
+		{ state: "skipped", switchOn: true, saved: "nothing_to_resume" },
+		{ state: "completed", switchOn: false, saved: "paused" },
+		{ state: "completed", switchOn: true, saved: "paused" },
+	];
+	const good = cases.map(c => c.state === "completed" && c.switchOn ? c.saved : "missed");
+	expect(good).toEqual(["missed", "missed", "paused"]);
+	for (const item of Object.values(packet.findings) as any[]) {
+		item.checks.original.result = { file: "control.json", path: ["0"] };
+		item.checks.neighbor = { input: "completed with the switch off", expected: "missed", result: { file: "control.json", path: ["1"] } };
+	}
+	put(proof, JSON.stringify(packet));
+	put(".shepherd/tmp/control.json", JSON.stringify(["counted", "missed", "paused"]));
+	expect(decide().status).toBe(2);
+	put(".shepherd/tmp/control.json", JSON.stringify(["missed", "paused", "paused"]));
+	expect(decide().status).toBe(2);
+	put(".shepherd/tmp/control.json", JSON.stringify(good));
+	put(draft, proposed.replace("finished work", "any work")); expect(decide().status).toBe(2);
+	put(draft, proposed);
+	const bought = decide(); expect(bought.out).toContain("recheck:"); expect(bought.status).toBe(0);
+	put(plan, proposed); git("add", plan);
+	expect(gate("pr-exception", "Open the PR with the one wording edit").status).toBe(0);
+	const pending = gate("record"); expect(pending.status).not.toBe(0); expect(pending.out).toContain("PR-only owner exception:");
+	expect(review("diff", "--cap-decision", "1").status).toBe(2);
+	put("job.ts", "export const check = false;\n"); git("add", "job.ts");
+	expect(review("diff", "--delta", "--cap-decision", "1").status).toBe(2);
+	git("restore", "--source=HEAD", "--staged", "--worktree", "job.ts");
+	seat("a", PASS); seat("b", PASS);
+	const repaired = review("diff", "--delta", "--cap-decision", "1"); expect(repaired.status, repaired.out).toBe(0);
+	const prompt = readFileSync(join(project, ".git/shepherd/diff-2-prompt.md"), "utf8");
+	expect(prompt).toContain("Focused wording recheck.");
+	expect(prompt).not.toContain("Read the job's saved paused disposition.");
+	expect(run(shepherd, "precheck").status).toBe(0);
+	const result = gate("record"); expect(result.status, result.out).toBe(0); expect(result.out).toContain("Approved: diff run 2");
+	expect(gate("clock", "gh-80-wording", "answered", "93").status).toBe(2);
 }, 120_000);
