@@ -3,6 +3,8 @@ import { describe, expect, it } from "bun:test";
 import { capOptions, chooseAtCap, ownerRepairProof, readChoiceOrder } from "./cap-decision";
 import { policyOf } from "./config";
 import {
+	planLimitAllowsHandoff,
+	rebaseImpact,
 	capSource,
 	checksVerdict,
 	countCheck,
@@ -863,4 +865,39 @@ it("requires access to the material for either verdict and separates optional ch
 	}
 	expect(reviewAccess("Reviewed input: diff\nCould not verify: the diff", "diff")).toBeDefined();
 	expect(reviewAccess("Reviewed input: diff\nCould not verify: optional: post-release metric", "diff")).toBeUndefined();
+});
+
+describe("plan and diff review routing", () => {
+	const implementation = { stage: "implementation", detail: "Trace the decided behavior in the diff" };
+	const release = { stage: "post-release", detail: "Check the released count", source: "reader.ts:3", owner: "Team A", due: "2030-02-28" };
+	const plan = "reader.ts:3 | Team A | 2030-02-28";
+	const allowed = (items: unknown, line = plan, readable = true) => {
+		const field = JSON.stringify(items);
+		return planLimitAllowsHandoff("Could not verify: " + field, field, line, () => readable);
+	};
+	it("accepts only explicit, settled limitations in one saved reviewer field", () => {
+		expect(allowed([implementation, release])).toBe(true);
+		expect(allowed([implementation, { stage: "design", detail: "Which counter?" }])).toBe(false);
+		expect(allowed([release], plan, false)).toBe(false);
+		for (const line of ["reader.ts:30 | Team A | 2030-02-28", "reader.ts:3 | Team Alpha | 2030-02-28", "Team A | 2030-02-28\\nreader.ts:3", "reader.ts:3 | Team A"]) {
+			expect(allowed([release], line)).toBe(false);
+		}
+		expect(allowed([{ ...release, due: "2030-02-30" }], plan.replace("28", "30"))).toBe(false);
+		expect(allowed([])).toBe(false);
+		const missed = "I could not inspect the caller.";
+		expect(planLimitAllowsHandoff("Could not verify: " + missed, missed, plan, () => true)).toBe(false);
+		expect(planLimitAllowsHandoff("Could not verify: none\\nCould not verify: " + missed, undefined, plan, () => true)).toBe(false);
+		expect(planLimitAllowsHandoff("", undefined, plan, () => true)).toBe(false);
+		expect(planLimitAllowsHandoff("Could not verify: none", undefined, plan, () => true)).toBe(true);
+	});
+	it("keeps a delta only for small, inert changes under the configured plan directory", () => {
+		const doc = "proposals/design.md";
+		const impact = (up: string[], own: string[], inert = true, cosmetic = true) =>
+			rebaseImpact(up, own, () => inert, () => cosmetic, planDocIn("proposals"));
+		expect(impact([doc], [])).toBe("unrelated");
+		expect(impact([doc], [doc])).toBe("delta");
+		expect(impact([doc], [doc], true, false)).toBe("full");
+		expect(impact([doc], [], false)).toBe("full");
+		for (const path of ["docs/plans/default.md", "proposals/SKILL.md", "caller.ts"]) expect(impact([path], [])).toBe("full");
+	});
 });

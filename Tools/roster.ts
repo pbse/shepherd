@@ -434,10 +434,75 @@ export function reviewAccess(text: string, stage: string, verdict = "PASS"): str
 		return "The reviewer reported an unverified input. Inspect the required material; label only a genuinely optional limitation as optional.";
 }
 
+const limitationField = /^[#>*_`\s-]*(?:\d+[.)]\s*)?could not verify\b[^:]*:/i;
+
+// A cap can hand off only what the reviewer declared in one field of its saved answer.
+export function planLimitAllowsHandoff(answer: string, recorded: string | undefined, plan: string, readable: (ref: string) => boolean) {
+	const fields = answer.split("\n").filter(line => limitationField.test(line));
+	if (fields.length !== 1 || unverifiedOf(answer) !== recorded) return false;
+	const value = fields[0].slice(fields[0].indexOf(":") + 1).trim();
+	if (!recorded) return /^[-*\s]*none\.?$/i.test(value);
+	return value === recorded && futureEvidenceOnly(value, plan, readable);
+}
+
+// Only reviewers supply this declaration. Preserve their original limitation in the receipt.
+function futureEvidenceOnly(
+	raw: string,
+	plan: string,
+	readable: (reference: string) => boolean,
+): boolean {
+	let limits: unknown;
+	try {
+		limits = JSON.parse(raw);
+	} catch {
+		return false;
+	}
+	if (!Array.isArray(limits) || !limits.length) return false;
+	return limits.every((item) => {
+		if (!item || typeof item.detail !== "string" || !item.detail.trim()) return false;
+		if (item.stage === "implementation") return Object.keys(item).length === 2;
+		if (item.stage !== "post-release" || Object.keys(item).length !== 5) return false;
+		const { source, owner, due } = item;
+		if (
+			typeof source !== "string" ||
+			(!/^[^/\s:][^:\r\n]*:[1-9]\d*$/.test(source) || source.split("/").includes("..")) ||
+			typeof owner !== "string" ||
+			!owner.trim() ||
+			typeof due !== "string" ||
+			!/^\d{4}-\d\d-\d\d$/.test(due)
+		)
+			return false;
+		const date = new Date(due);
+		return (
+			!Number.isNaN(date.getTime()) &&
+			date.toISOString().slice(0, 10) === due &&
+			plan
+				.split("\n")
+				.some((line) => [source, owner, due].every((field) => new RegExp(`(?<![\\w./-])${field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w./-])`, "u").test(line))) &&
+			readable(source)
+		);
+	});
+}
+
+export function rebaseImpact(
+	upstream: string[],
+	candidate: string[],
+	inert: () => boolean,
+	cosmetic: (file: string) => boolean,
+	planDoc: (file: string) => boolean,
+) {
+	if (upstream.length > 30 || upstream.some((file) => !planDoc(file) || file.endsWith("/SKILL.md") || !/^[\w./-]+$/.test(file)))
+		return "full";
+	if (upstream.length && !inert()) return "full";
+	const intersection = upstream.filter((file) => candidate.includes(file));
+	if (intersection.some((file) => !cosmetic(file))) return "full";
+	return intersection.length ? "delta" : "unrelated";
+}
+
 // Read the limitations section up to the next result field. A list of only "none" is empty.
 export function unverifiedOf(text: string): string | undefined {
 	const lines = text.split("\n");
-	const at = lines.findIndex((l) => /^[#>*_`\s-]*(?:\d+[.)]\s*)?could not verify\b[^:]*:/i.test(l));
+	const at = lines.findIndex((l) => limitationField.test(l));
 	if (at < 0) return undefined;
 	const list = [lines[at].replace(/^[^:]*:[*_`]*\s*/, "")];
 	for (const l of lines.slice(at + 1)) {
