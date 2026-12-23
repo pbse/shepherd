@@ -21,6 +21,22 @@ for (const path of ["bin", "Tools", "shepherd.defaults.json"]) cpSync(join(tools
 const shepherd = join(install, "bin/shepherd");
 const gate = (args: string) => sh(`${shepherd} gate ${args}`);
 const seat = (name: string, review: string) => writeFileSync(join(fake, name), review);
+function saveChecks(root: string, result: string, kind: string, reference: string, observed: string, input: string, control: string) {
+	const data = JSON.parse(result);
+	expect(data.checks.length).toBe(1);
+	const check = data.checks[0];
+	check.kind = kind;
+	check.reference = reference;
+	check.neighbor = { input, expected: control };
+	writeFileSync(join(root, data.trace), JSON.stringify({
+		version: data.version, tree: data.tree, results: [{ at: check.at, executed: kind === "run",
+			samples: [{ input: check.original.input, observed }, { input, observed: control }] }],
+	}));
+	const path = ".shepherd/tmp/checked.json";
+	writeFileSync(join(root, path), JSON.stringify(data));
+	return path;
+}
+
 const PASS = "Reviewed input: diff\nCould not verify: none\nBLOCKING: 0\nVERDICT: PASS\n";
 const PLAN_PASS = "Reviewed input: plan\nCould not verify: none\nSCORES: Correctness 10, Blast radius 10, Delivery effort and reuse 9, Proof of outcome 9\nBLOCKING: 0\nVERDICT: PASS\n";
 const FAIL = "Reviewed input: diff\nBLOCKING: greet() drops the name it is given, a.ts:1\nRepair case: {\"input\":\"one name\",\"at\":\"greeting\",\"before\":\"hello\",\"expected\":\"hello Ada\"}\nCould not verify: none\nBLOCKING: 1\nVERDICT: FAIL\n";
@@ -176,8 +192,18 @@ it("carries a change from plan to approval on the settings' reviewers and decide
 	writeFileSync(primary, "unreadable");
 	seat("a", PASS);
 	perform("diff");
-	const bought = gate("diff .shepherd/tmp/m.md --author claude --stale-ok --cap-decision 1");
-	expect(bought.out).toContain("gate: diff run 2");
+	const buy = "diff .shepherd/tmp/m.md --author claude --stale-ok --cap-decision 1";
+	expect(gate(buy).out).toContain("gate cases diff");
+	const greeting = (name: string) => sh(`node --experimental-strip-types --input-type=module -e 'import { greet } from "./a.ts"; console.log(greet("${name}"))'`).out.split("\n")[0];
+	const trace = () => saveChecks(repo, gate("cases diff").out, "run", "greet(name)", greeting("Ada"), "another name", greeting("Lin"));
+	const path = trace();
+	const checked = join(repo, path);
+	const stale = JSON.parse(readFileSync(checked, "utf8"));
+	stale.tree = "different";
+	writeFileSync(checked, JSON.stringify(stale));
+	expect(gate(buy + " --cases " + path).out).toContain("Stale");
+	const bought = gate(buy + " --cases " + trace());
+	expect(bought.out, bought.out).toContain("gate: diff run 2");
 	expect(bought.code).toBe(0);
 
 	// No approval without precheck on this tree; then approved.
@@ -246,9 +272,9 @@ esac\n`);
 	expect(sh(`git update-ref refs/heads/main ${baselineBeforeSplit}`).code).toBe(0);
 
 	// A round the owner lets run without a seat says so in the record.
-	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive b").code).toBe(0);
+	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive b --cases " + trace()).code).toBe(0);
 	expect(gate("record").out).toMatch(/Reviewers: .*diff run 3 a \(requested, via sh\) high \(waived: b\)/);
-	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive gemini").out).toContain("--waive names a seat this round would seat: a, b");
+	expect(gate("diff .shepherd/tmp/m.md --author claude --stale-ok --waive gemini --cases " + trace()).out).toContain("--waive names a seat this round would seat: a, b");
 	expect(gate("clock gh-1-demo asked 1 scope").code).toBe(0);
 	expect(gate("clock gh-1-demo answered 1").code).toBe(0);
 	expect(gate("clock gh-1-demo pr-open 0").code).toBe(0);
@@ -290,12 +316,13 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(local("review-instruction", "plan", "advance", "one checked repair").status).toBe(0);
 	mkdirSync(join(work, "docs/plans"), { recursive: true });
 	writeFileSync(join(work, "docs/plans/gh-27.md"), "# Plan\n\n## Acceptance criteria\n1. Keep the name. (kept)\n");
-	const failedPlan = PLAN_PASS.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: misses the caller\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL");
+	const failedPlan = PLAN_PASS.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: misses the caller\nRepair case: {\"input\":\"caller\",\"at\":\"name\",\"before\":\"lost\",\"expected\":\"kept\"}\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL");
 	seat("a", failedPlan);
 	seat("b", PLAN_PASS);
 	const review = () => spawnSync(shepherd, ["gate", "plan", ".shepherd/tmp/plan.md", "--author", "claude", "--stale-ok"], { cwd: work, env, encoding: "utf8" });
 	expect(review().status).toBe(0);
-	const second = review();
+	const file = saveChecks(work, local("cases", "plan").stdout, "inspection", "plan line 4", "kept", "empty name", "empty");
+	const second = local("plan", ".shepherd/tmp/plan.md", "--author", "claude", "--stale-ok", "--cases", file);
 	expect(second.status).toBe(0);
 	expect(second.stdout).toContain("decide plan");
 	expect(gate(`clock ${delivery} asked 15 repair`).out).toContain("decide plan");
@@ -311,6 +338,13 @@ it("routes a capped plan from the main checkout until the current run has an own
 	expect(gate(`clock ${delivery} asked 17 repair`).code).toBe(2);
 	appendFileSync(receipt, JSON.stringify({ ...referral, run: 2 }) + "\n");
 	expect(gate(`clock ${delivery} asked 18 repair`).code).toBe(0);
+	// Simulate the loss of the second saved review on a legacy installation.
+	const old = readFileSync(receipt, "utf8").trim().split("\n").map(line => JSON.parse(line));
+	const missing = old.find(row => row.kind === "gate" && row.stage === "plan" && row.run === 2);
+	delete missing.items;
+	missing.seats[0].attempts = [];
+	writeFileSync(receipt, old.map(row => JSON.stringify(row)).join("\n")+"\n");
+	seat("a", PLAN_PASS);
 	const launch = (...args: string[]) => local("plan", ".shepherd/tmp/plan.md", "--author", "claude", "--stale-ok", ...args);
 	expect(launch("--more-rounds", "one checked repair", "--reread").status).toBe(2);
 	expect(local("review-instruction", "plan", "direct", "read the same plan again", "--reread").status).toBe(0);
@@ -353,10 +387,12 @@ it("hands settled evidence to the diff and reviews a changed target branch", () 
 	writeFileSync(join(project, "proposals/demo.md"), "# Plan\n\n## Acceptance criteria\nKeep the recorded count.\n\n## Readback\nreader.ts:1 — Example team — 2030-02-28\n");
 	const limitation = [{ stage: "post-release", detail: "read the released count", source: "reader.ts:1", owner: "Example team", due: "2030-02-28" }];
 	seat("a", PLAN_PASS.replace("Could not verify: none", "Could not verify: " + JSON.stringify(limitation))
-		.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: Check the recorded count in the diff, reader.ts:1\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL"));
+		.replace("Correctness 10", "Correctness 7").replace("BLOCKING: 0", "BLOCKING: Check the recorded count in the diff, reader.ts:1\nRepair case: {\"input\":\"one row\",\"at\":\"count\",\"before\":\"none\",\"expected\":\"1\"}\nBLOCKING: 1").replace("VERDICT: PASS", "VERDICT: FAIL"));
 	seat("b", PLAN_PASS);
 	expect(review("plan").code).toBe(0);
-	expect(review("plan").code).toBe(0);
+	const results = (stage: string) => saveChecks(project, gate("cases", stage).out, stage === "plan" ? "inspection" : "run", "reader.ts:1",
+		run("node", ["--experimental-strip-types", "--input-type=module", "-e", 'import {count} from "./reader.ts"; console.log(count)']).out.split("\n")[0], "no rows", "0");
+	expect(review("plan", "--cases", results("plan")).code).toBe(0);
 	const packet = JSON.parse(gate("decide", "plan").out);
 	packet.previous = "The plan identifies the source of the count.";
 	const item = packet.findings["a 1"];
@@ -368,7 +404,9 @@ it("hands settled evidence to the diff and reviews a changed target branch", () 
 	expect(gate("proceed", "--cap-decision", "2").code).toBe(0);
 	git("add", "proposals");
 	seat("a", PASS); seat("b", PASS);
-	expect(review("diff").code).toBe(0);
+	expect(review("diff").out).toContain("gate cases diff");
+	const runDiff = (...args: string[]) => review("diff", ...args, "--cases", results("diff"));
+	expect(runDiff().code).toBe(0);
 	git("commit", "-qm", "proposal");
 	const diffPrompt = (round: number) => readFileSync(join(project, ".git/shepherd/diff-" + round + "-prompt.md"), "utf8");
 	expect(diffPrompt(1)).toContain("read the released count");
@@ -387,20 +425,20 @@ it("hands settled evidence to the diff and reviews a changed target branch", () 
 	expect(record.out).toContain("Rebase observation:");
 	expect(record.out).toContain("Approved: diff run 1");
 	expect(review("diff", "--delta").out).toContain("full");
-	expect(review("diff").code).toBe(0);
+	expect(runDiff().code).toBe(0);
 	expect(diffPrompt(2)).toContain("Inspect git diff");
 	git("checkout", "-q", "release");
 	mkdirSync(join(project, "proposals"));
 	writeFileSync(join(project, "proposals/other.md"), "# An unrelated plan\\n");
 	git("add", "proposals/other.md"); git("commit", "-qm", "document another proposal"); git("push", "team", "release");
 	git("checkout", "-q", "feature");
-	expect(review("diff", "--delta").code).toBe(0);
+	expect(runDiff("--delta").code).toBe(0);
 	expect(diffPrompt(3)).toContain("unrelated");
 	expect(diffPrompt(3)).toContain("Delta input");
 	git("remote", "set-url", "team", join(root, "missing.git"));
 	expect(review("diff").code).toBe(2);
 	expect(review("diff", "--review-on-current-base", "--delta").code).toBe(2);
-	expect(review("diff", "--review-on-current-base").code).toBe(0);
+	expect(runDiff("--review-on-current-base").code).toBe(0);
 }, 120_000);
 
 it("lets the decider buy one exact plan wording recheck without passing the diff", () => {
@@ -477,7 +515,8 @@ it("lets the decider buy one exact plan wording recheck without passing the diff
 	expect(review("diff", "--delta", "--cap-decision", "1").status).toBe(2);
 	git("restore", "--source=HEAD", "--staged", "--worktree", "job.ts");
 	seat("a", PASS); seat("b", PASS);
-	const repaired = review("diff", "--delta", "--cap-decision", "1"); expect(repaired.status, repaired.out).toBe(0);
+	const checks = saveChecks(project, gate("cases", "diff").out, "inspection", plan + ":5", good[0], "completed with the switch off", good[1]);
+	const repaired = review("diff", "--delta", "--cap-decision", "1", "--cases", checks); expect(repaired.status, repaired.out).toBe(0);
 	const prompt = readFileSync(join(project, ".git/shepherd/diff-2-prompt.md"), "utf8");
 	expect(prompt).toContain("Focused wording recheck.");
 	expect(prompt).not.toContain("Read the job's saved paused disposition.");

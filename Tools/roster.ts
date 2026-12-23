@@ -2,6 +2,7 @@
 // version of each model, the model check, attempt outcomes and the Seats record line. Pure, so gate.ts, precheck.ts,
 // metrics.ts and roster.test.ts share it.
 
+import { parseData } from "./checks.ts";
 import { repoName } from "./github.ts";
 
 export type Stage = "plan" | "diff";
@@ -438,11 +439,38 @@ const limitationField = /^[#>*_`\s-]*(?:\d+[.)]\s*)?could not verify\b[^:]*:/i;
 
 // A cap can hand off only what the reviewer declared in one field of its saved answer.
 export function planLimitAllowsHandoff(answer: string, recorded: string | undefined, plan: string, readable: (ref: string) => boolean) {
+	return planEvidence(answer, recorded, plan, readable).kind === "settled";
+}
+
+export function planEvidence(answer: string, recorded: string | undefined, plan: string, readable: (ref: string) => boolean, path?: string) {
+	const unknown = { kind: "unknown" } as const;
+	const settled = { kind: "settled" } as const;
 	const fields = answer.split("\n").filter(line => limitationField.test(line));
-	if (fields.length !== 1 || unverifiedOf(answer) !== recorded) return false;
+	if (fields.length !== 1 || unverifiedOf(answer) !== recorded) return unknown;
 	const value = fields[0].slice(fields[0].indexOf(":") + 1).trim();
-	if (!recorded) return /^[-*\s]*none\.?$/i.test(value);
-	return value === recorded && futureEvidenceOnly(value, plan, readable);
+	if (!recorded) return /^[-*\s]*none\.?$/i.test(value) ? settled : unknown;
+	if (value !== recorded) return unknown;
+	const target = value.match(/^Retrieve: ([^/:\s][^:\r\n]*:[1-9]\d*)$/)?.[1];
+	if (target && !target.split("/").includes("..") && readable(target)) return { kind: "recover", targets: [target] } as const;
+	if (futureEvidenceOnly(value, plan, readable, path)) return settled;
+	if (!path) return unknown;
+	let entries;
+	try { entries = parseData(value); } catch { return unknown; }
+	if (!Array.isArray(entries) || !entries.length) return unknown;
+	const targets = new Set<string>();
+	for (const entry of entries) {
+		if (futureEvidenceOnly(JSON.stringify([entry]), plan, readable, path)) continue;
+		if (typeof entry?.source !== "string" || !entry.source.startsWith(path + ":") ||
+			!/^[1-9]\d*$/.test(entry.source.slice(path.length + 1))) return unknown;
+		const possible = plan.split("\n").flatMap((line, i) => {
+			if (typeof entry.due !== "string" || !line.includes(entry.due)) return [];
+			const source = path + ":" + (i + 1);
+			return futureEvidenceOnly(JSON.stringify([{ ...entry, source }]), plan, () => true, path) ? [source] : [];
+		});
+		if (possible.length !== 1 || !readable(possible[0])) return unknown;
+		targets.add(possible[0]);
+	}
+	return targets.size ? { kind: "recover", targets: [...targets] } as const : unknown;
 }
 
 // Only reviewers supply this declaration. Preserve their original limitation in the receipt.
@@ -450,10 +478,11 @@ function futureEvidenceOnly(
 	raw: string,
 	plan: string,
 	readable: (reference: string) => boolean,
+	path?: string,
 ): boolean {
 	let limits: unknown;
 	try {
-		limits = JSON.parse(raw);
+		limits = parseData(raw);
 	} catch {
 		return false;
 	}
@@ -476,9 +505,13 @@ function futureEvidenceOnly(
 		return (
 			!Number.isNaN(date.getTime()) &&
 			date.toISOString().slice(0, 10) === due &&
-			plan
-				.split("\n")
-				.some((line) => [source, owner, due].every((field) => new RegExp(`(?<![\\w./-])${field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w./-])`, "u").test(line))) &&
+			plan.split("\n").some((entry, i) => entry.split(";").some(line => {
+				if (line.match(/\b\d{4}-\d\d-\d\d\b/g)?.length !== 1) return false;
+				if ([source, owner, due].every((field) => new RegExp(`(?<![\\w./-])${field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w./-])`, "u").test(line))) return true;
+				if (!path || source !== path + ":" + (i + 1)) return false;
+				const fields = line.split(/[|,]/).map(f => f.trim().replace(/^(owner|due):?\s+/i, ""));
+				return fields.some((f, n) => f === owner && fields[n + 1] === due);
+			})) &&
 			readable(source)
 		);
 	});

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs one Shepherd tool on Bun or Node, whichever this machine has.
-#   shepherd gate <roster|hosting|plan|proceed|diff|record|decide|close|hook|merge|settings|workspace|tree|handoff|clock|review-instruction|cap-report> ...
+#   shepherd gate <roster|hosting|brief|cases|plan|proceed|diff|record|decide|close|hook|merge|settings|workspace|tree|handoff|clock|review-instruction|cap-report> ...
 #   shepherd precheck [--full | --replay <files>]
 #   shepherd tracker <issue|comment|state|assign|create> ...
 #   shepherd metrics [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--author <login>]
@@ -42,7 +42,7 @@ The seat is saved in this machine's profile, used in repositories without a team
 own settings instead, which apply in every repository, over a team file.
 HELP
 				;;
-			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | tree | handoff | clock | review-instruction | cap-report' ;;
+			gate) printf '%s\n' 'Usage: shepherd gate roster | hosting | brief | cases | plan | proceed | diff | record | decide | close | hook | merge | settings | workspace | tree | handoff | clock | review-instruction | cap-report' ;;
 			*) usage ;;
 		esac
 		exit 0 ;;

@@ -66,6 +66,10 @@ flowchart LR
 | **Settings** | Who reviews, who decides and when, your branch, your commands. |
 | **Receipts** | The proof: which exact code each reviewer passed. They go into the PR. |
 
+Simple tickets use a short plan. The author checks callers and edge cases while writing the change. You can use Ponytail v5, your own skill or a manual check. Every configured reviewer still gives an independent verdict.
+
+**Upgrading an existing installation?** Failed reviews now require a structured repair case. Before the next repair round, use `shepherd gate cases plan` or `shepherd gate cases diff` and follow [the worked example](docs/repairs.md). Start a fresh decision packet for any unfinished decision.
+
 ## Why you can trust the result
 
 - **Reviews are tied to exact code.** Change one line during a review and that review no longer counts.

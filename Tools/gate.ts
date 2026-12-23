@@ -5,6 +5,7 @@
 //   gate.ts record [--head <sha>]
 //   gate.ts proceed [--override "<the owner's words>"] [--limits "<main-path check>"] [--split <worktree>] [--cap-decision <run>]
 //   gate.ts close <record.json>
+//   gate.ts cases <plan|diff>
 //   gate.ts decide <plan|diff> [evidence.json]
 //   gate.ts handoff --issue <issue.json> --next "<text>" [--pr <url> --head <sha>]
 //   gate.ts merge <PR number> --head <approved commit SHA> --approved "<the owner's words>"
@@ -18,13 +19,15 @@
 // roster exits 2 on a refusal; record exits 0 only if approved; proceed and close exit 0 once they record their decision.
 
 import { spawn, spawnSync } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, realpathSync, appendFileSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { sep, basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { upstreamReview, upstreamContext } from "./review-impact.ts";
 import { capOptions, chooseAtCap, chooseByCommand, decisionKey, ownerRepairProof, repairCase, repairProblem, type CapPacket } from "./cap-decision.ts";
+import { controls } from "./checks.ts";
+import { collect, decisions, digest, focus, freshControl, parseData, planSize, progress, readTrace, reviewSummary, ruleProblem, template, verify } from "./evidence.ts";
 import { githubEnv, githubTargets } from "./github.ts";
 import { HOME, ignoreTmp, loadConfig, preferredAuthor, SKILL_DIR } from "./config.ts";
 import {
@@ -76,7 +79,7 @@ import {
 	type Stage,
 	unexplained,
 	unverifiedOf,
-	planLimitAllowsHandoff,
+	planEvidence,
 	reviewAccess,
 	verdictOf,
 } from "./roster.ts";
@@ -290,7 +293,7 @@ const CONTRACT = [
 ].join("\n");
 // Ahead of every plan manifest, after CONTRACT: the scorecard planCard checks (SKILL.md rule 4a).
 const PLAN_CARD = [
-	'Use one Could not verify line. For a failed plan, only when EVERY limitation is future work with a settled answer, put a one-line JSON array there. Each item is {"stage":"implementation","detail":"what the diff must establish"} or {"stage":"post-release","detail":"what only release proves","source":"tracked/path:line","owner":"name","due":"YYYY-MM-DD"}. For post-release, inspect the source today and copy its source reference, owner and date from the same readback line in the plan. If any missing fact could change the design, use plain text for all limits. Use none if everything was verifiable.',
+	'Use one Could not verify line. For a failed plan, only when EVERY limitation is future work with a settled answer, put a one-line JSON array there. Each item is {"stage":"implementation","detail":"what the diff must establish"} or {"stage":"post-release","detail":"what only release proves","source":"tracked/path:line","owner":"name","due":"YYYY-MM-DD"}. For post-release, inspect the source today and copy its source reference, owner and date from the same readback line in the plan. For one existing citation you could not open, use Retrieve: path:line. If any missing fact could change the design, use plain text for all limits. Use none if everything was verifiable.',
 	"Score required release checks by whether they distinguish the known failure from the corrected result. An optional author-added check costs no points.",
 	"Score the plan on four axes, 0-10 each, in whole numbers. Deduct only for a BLOCKING finding or a missing artifact (a path:line, a production row, a command output, a caller); a NOTE costs nothing. 10: every claim on the axis has its artifact. 9: one named residual. A claim without an artifact is prose and does not count. An axis whose main path you could not verify scores at most 7.",
 	"- Correctness: trace a real input (the plan's own, when it gives one) through the writer or decision it reaches to the first observable result, or trace the demonstrated gap. Could every written criterion pass while the user still gets the wrong result, or while a criterion the manifest quotes from the ticket goes unmet? One the plan marks changed or dropped cites the owner's decision. Name the expected behavior.",
@@ -339,6 +342,7 @@ function listing(runner: Runner, env: Record<string, string> = {}, models?: stri
 }
 
 type Call = {
+	validation?: { registry: Map<string,string>; cases: ReturnType<typeof collect> };
 	seat: string;
 	runner: Runner;
 	id: string;
@@ -477,7 +481,8 @@ async function attempt(c: Call, file: string, prompt: string, out: string, stage
 	const { verdict, lines } = verdictOf(text);
 	const card = stage === "plan" && verdict ? planCard(text, verdict, cfg.plan.bar) : undefined;
 	const format = card && "error" in card ? card.error : stage === "diff" && verdict ? countCheck(text, verdict) : undefined;
-	const refused = format ?? (verdict ? reviewAccess(text, stage, verdict) : undefined);
+	const refused = format ?? (verdict ? reviewAccess(text, stage, verdict) : undefined) ??
+		(verdict === "FAIL" && c.validation ? blockingFindings(text).map(issue => ruleProblem(issue, c.validation!.registry, c.validation!.cases)).find(Boolean) : undefined);
 	const why = (
 		[
 			[spawnError, `spawn ${spawnError}`],
@@ -636,9 +641,100 @@ function deltaInput(stage: string, base: string, tree: string) {
 	return { text, receipt: { from: prev.run, lines: text.split("\n").length, changed: changedLines(from, tree), full: changedLines(base, tree) } };
 }
 
+function readData(file: string) {
+	const path = realpathSync(file);
+	const stat = statSync(path);
+	if (!path.startsWith(realpathSync(cfg.tmpDir) + sep) || !stat.isFile() || stat.size > 4 * 1024 * 1024)
+		throw Error("Expected a small results file under " + cfg.tmpDir);
+	return parseData(readFileSync(path, "utf8"));
+}
+
+function local<T>(work: () => T): T {
+	try { return work(); } catch (error) { return refuse(error instanceof Error ? error.message : String(error)); }
+}
+
+function sources(round: any) {
+	const entries = round.items ?? reviewFindings(round);
+	if (!entries) refuse("restore the saved findings from " + round.stage + " run " + round.run);
+	return Object.entries(entries).map(([id, item]) => ({
+		id: [round.stage, round.run, id].join(" "), issue: (item as { issue: string }).issue,
+	}));
+}
+
+// Preserve the whole sequence of failures, including findings absent from the latest reply.
+// A completed pass, closure or new plan decision starts another sequence.
+function windowOf(rows: any[], stage: string) {
+	const since = rows.findLastIndex(r => r.kind === "decision" || (r.kind === "close" && r.stage === stage));
+	const completed = countedRounds(rows.slice(since + 1), stage);
+	return completed.slice(completed.findLastIndex(r => !failedAnyway(r)) + 1);
+}
+function active(rows: any[], stage: string) {
+	const decision = rows.findLast(r => r.kind === "decision");
+	const recent = rows.slice(rows.lastIndexOf(decision) + 1);
+	const rounds = countedRounds(recent, stage);
+	const failed = rounds.filter(r => failedAnyway(r) && !rounds.some(later => later.rereadOf === r.run) &&
+		!recent.some(c => c.kind === "close" && c.stage === stage && c.run === r.run));
+	const carried = stage === "diff" && (decision?.outcome === "override" || decision?.fromOutcome === "override")
+		? decision.earlier ?? sentOn(rows, decision).map((issue, i) => ({ id: "plan " + (decision.fromRun ?? decision.run) + " " + i, issue })) : [];
+	return [...carried, ...failed.flatMap(sources)];
+}
+function context(rows: any[], stage: string, base: string, tree: string, rereadOf?: number) {
+	const plan = reviewCriteria(base, tree, rows)?.path;
+	const decision = stage === "diff" ? rows.findLast(r => r.kind === "decision")?.start : undefined;
+	const prior = countedRounds(rows, stage).at(-1)?.start;
+	const binding = { stage, base, tree, plan, decision, prior };
+	const cases = rereadOf ? [] : local(() => collect(active(rows, stage)));
+	return { cases, binding };
+}
+function showCases(stage: string) {
+	if (!["plan", "diff"].includes(stage)) refuse("use gate cases plan or gate cases diff");
+	const rows = read();
+	const { binding, cases } = context(rows, stage, forkPoint(), fingerprint());
+	const last = countedRounds(rows, stage).at(-1);
+	const cap = rows.find(r => r.kind === "cap" && r.stage === stage && r.run === last?.run && r.source === "model");
+	const proposed = neighbors(stage, cap, undefined);
+	const draft = template(binding, cases);
+	for (const check of draft.checks) {
+		const choice = check.sources.map(s => proposed[s]).find(Boolean);
+		if (choice) {
+			check.neighbor = { input: choice.input, expected: choice.expected, observed: "" };
+			if (choice.challenges) check.challenges = choice.challenges.map(row => ({ ...row, observed: "" }));
+		}
+	}
+	console.log(JSON.stringify({ ...draft, trace: join(cfg.tmpDir, "trace.json") }, null, 2));
+}
+function neighbors(stage: string, cap: any, proof: any) {
+	const findings: CapPacket["findings"] = cap?.packet?.findings ?? proof?.findings ?? {};
+	const selected = new Map<string, { input: string; expected: string; observed: string; challenges?: ReturnType<typeof controls> }>();
+	for (const [id, item] of Object.entries(findings)) {
+		const pair = cap?.action === "narrow" ? item.smallerChecks : item.checks;
+		if (item.kind !== "optional" && pair?.neighbor)
+			selected.set([stage, cap?.run ?? proof.run, id].join(" "), { ...pair.neighbor, observed: "", challenges: pair.challenges });
+	}
+	return Object.fromEntries(selected);
+}
+
+function wordingOnly(rows: any[], stage: string, base: string, tree: string, cases: ReturnType<typeof collect>) {
+	const previous = countedRounds(rows, stage).at(-1);
+	if (stage !== "diff" || !previous || previous.base !== base || !cases.length) return false;
+	const current = reviewCriteria(base, tree, rows);
+	if (!current || current.hash !== reviewCriteria(base, previous.tree, rows)?.hash) return false;
+	const files = git(["diff", "--no-renames", "--name-only", "-z", previous.tree, tree]).split("\0").filter(Boolean);
+	if (files.length !== 1 || files[0] !== current.path || basename(current.path) === "SKILL.md" ||
+		!git(["ls-tree", tree, "--", ":(literal)" + current.path]).startsWith("100644 blob ")) return false;
+	const readers = spawnSync("git", ["grep", "-q", "-F", "-e", basename(current.path), tree, "--", ":(exclude)*.md"], { timeout: 10_000 });
+	if (readers.status !== 1) return false;
+	const patch = git(["diff", "--no-ext-diff", "--no-textconv", "-U0", previous.tree, tree]);
+	if (/^(?:old mode|new mode|deleted file|new file)/m.test(patch)) return false;
+	const hunks = [...patch.matchAll(/^@@ -(\d+)(,\d+)? \+\d+(,\d+)? @@/gm)];
+	if (hunks.some(h => h[2] || h[3])) return false;
+	return focus(cases, { plan: current.path, sameBase: true, samePromise: true, files, lines: hunks.map(h => Number(h[1])) });
+}
+
 function reviewCriteria(base: string, tree: string, rows: any[]) {
 	const paths = git(["diff", "--name-only", "--no-renames", base, tree, "--", cfg.plansDir]).split("\n").filter(planDoc);
-	const path = splitOf(rows)?.plan ?? (paths.length === 1 ? paths[0] : undefined);
+	const decided = rows.findLast(r => r.kind === "decision")?.path;
+	const path = splitOf(rows)?.plan ?? (paths.includes(decided) ? decided : paths.length === 1 ? paths[0] : undefined);
 	if (!path) return;
 	const criteria = criteriaOf(git(["show", `${tree}:${path}`]).split("\n"));
 	if (!criteria) return;
@@ -711,7 +807,7 @@ function reviewFindings(last: any) {
 			const example = { input: "", expected: "", observed: "" };
 			findings[`${seat.seat} ${i + 1}`] = {
 				issue: issue.trim(), kind: "", evidence: "", next: "",
-				checks: { reference: "", at: source?.at ?? "", original: { input: source?.input ?? "", before: source?.before ?? "", expected: source?.expected ?? "", observed: "" }, neighbor: { ...example } }
+				checks: { reference: "", ...(source && controls(source.at).length && { challenges: controls(source.at) }), at: source?.at ?? "", original: { input: source?.input ?? "", before: source?.before ?? "", expected: source?.expected ?? "", observed: "" }, neighbor: { ...example } }
 			};
 		}
 	}
@@ -896,17 +992,40 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	preflight.reason = "unreadable-review";
 	const findings = reviewFindings(last);
 	if (!findings) refuse("the full findings are unavailable; ask the owner for a full reread of the unchanged tree");
-	if (!file) { console.log(JSON.stringify({ promise: promise.text, previous: "", findings }, null, 2)); return; }
-	preflight.reason = "invalid-evidence";
-	let packet: CapPacket;
-	try { packet = JSON.parse(readFileSync(file, "utf8")); } catch { return refuse("the decision packet must be a JSON object"); }
-	const plan = stage === "plan" ? git(["show", `${last.tree}:${promise.path}`]) : "";
-	const limitsBlock = stage === "plan" && last.seats.some((seat: any) =>
-		!planLimitAllowsHandoff(savedReview(last, seat) ?? "", seat.unverified, plan, ref => {
+	const failed = windowOf(rows, stage);
+	const version = digest([stage, last.run, last.start, last.tree, criteria]);
+	const change = local(() => progress(failed.slice(0,-1).flatMap(sources), sources(last)));
+	const loadBlob = (path: string) => {
+		const stat = spawnSync("git", ["ls-tree", last.tree, "--", ":(literal)" + path], { encoding: "utf8", timeout: 10_000 });
+		if (stat.status || !/^100(?:644|755) blob /.test(stat.stdout)) return;
+		const blob = spawnSync("git", ["show", last.tree + ":" + path], { encoding: "utf8", timeout: 10_000, maxBuffer: 2 * 1024 * 1024 });
+		return blob.status === 0 ? blob.stdout : undefined;
+	};
+	const plan = stage === "plan" ? loadBlob(promise.path) : undefined;
+	const limits = stage === "plan" ? last.seats.map((seat: any) =>
+		planEvidence(savedReview(last, seat) ?? "", seat.unverified, plan ?? "", ref => {
 			const [path, line] = ref.split(":");
-			const blob = spawnSync("git", ["show", `${last.tree}:${path}`], { encoding: "utf8", timeout: 10_000, maxBuffer: 2 * 1024 * 1024 });
-			return blob.status === 0 && !!blob.stdout.split("\n")[Number(line) - 1]?.trim();
-		}));
+			return !!loadBlob(path)?.split("\n")[Number(line) - 1]?.trim();
+		}, promise.path)) : [];
+	const limitsBlock = limits.some((limit: any) => limit.kind !== "settled");
+	const recover = [...new Set<string>(limits.flatMap((limit: any) => limit.targets ?? []))];
+	if (recover.length) console.error("Read the cited evidence before another review: " + recover.join(", "));
+	if (!file) {
+		if (args.includes("--smaller")) {
+			for (const [id, item] of Object.entries(findings)) {
+				if (!item.checks) continue;
+				item.smallerChecks = structuredClone(item.checks);
+				for (const [choice, pair] of [["primary", item.checks], ["smaller", item.smallerChecks]] as const)
+					for (const part of ["original", "neighbor"] as const)
+						pair[part].result = { file: choice + ".json", path: [id, part] };
+			}
+		}
+		console.log(JSON.stringify({ promise: promise.text, previous: "", version, ...(args.includes("--smaller") && { smallerFix: "" }), findings }, null, 2));
+		return;
+	}
+	preflight.reason = "invalid-evidence";
+	const packet: CapPacket = local(() => parseData(readFileSync(file, "utf8")));
+	if (packet?.version !== version) refuse("Use a fresh decision packet from this failed review.");
 	const draft = flag(args, "--plan-text");
 	if (args.includes("--plan-text") && (!draft || draft.startsWith("--") || stage !== "diff"))
 		refuse("use decide diff <packet> --plan-text <proposed-plan-copy>");
@@ -916,8 +1035,19 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	}
 	const wording = draft ? proposedWording(draft, last.tree, promise.path) : undefined;
 	let options: ReturnType<typeof capOptions>;
-	try { options = capOptions(packet, findings, promise.text, stage, limitsBlock || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run), cfg.tmpDir, wording?.at); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
+	try { options = capOptions(packet, findings, promise.text, stage, limitsBlock || (stage === "plan" && planRounds(rows).at(-1)?.run !== last.run), cfg.tmpDir, wording?.at, version); } catch (e) { return refuse(e instanceof Error ? e.message : String(e)); }
 	const items = Object.values(packet.findings);
+	if (options.review) {
+		const history = local(() => collect(active(rows, stage)));
+		for (const action of ["review", "narrow"] as const) if (options[action]) {
+			const proposed = neighbors(stage, { packet, action, run: last.run }, undefined);
+			try { freshControl(history, last.checks, stage + " " + last.run, proposed); }
+			catch (e) {
+				if (action === "review") refuse(e instanceof Error ? e.message : "Check a new neighboring case");
+				delete options.narrow;
+			}
+		}
+	}
 	if (Object.keys(options).length === 1) {
 		preflight.reason = items.some(i => i.kind === "private") ? "private-context" : items.some(i => i.kind === "owner") ? "product-choice" : items.some(i => i.kind !== "optional" && !repairCase(i.issue)) ? "unreadable-review" : "unchecked-repair";
 		return refuse(preflight.reason === "unchecked-repair" ? repairProblem(packet.findings) ?? "Check the required repair before retrying." : preflight.reason + "; ask the owner locally");
@@ -934,7 +1064,7 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 	let source = "model";
 	let result: { action: string; reason?: string; pick?: unknown; usage?: unknown };
 	try {
-		const local = { stage: stage as Stage, reviewsLeft: ceiling - reviews, previousDecision: previousDecision?.action, findings: packet.findings };
+		const local = { progress: change, stage: stage as Stage, reviewsLeft: ceiling - reviews, previousDecision: previousDecision?.action, findings: packet.findings };
 		result = typeof cfg.decision.by === "string" ? await chooseAtCap(model, key!, local, options, cfg.decision) : chooseByCommand(cfg.decision.by.command, local, options);
 	} catch (e) {
 		source = "unavailable";
@@ -945,7 +1075,7 @@ async function decide(stage: string, file: string | undefined, args: string[]) {
 		result = { ...result, action: "owner", reason: "the review or its files changed during the decision" };
 		source = "stale";
 	}
-	const row = { kind: "cap", stage, run: last.run, tree: last.tree, base, planDecision: last.decision, criteria, model, source, start, end: Date.now(), packet, wording, skill, policy: POLICY.hash, ...result };
+	const row = { kind: "cap", stage, run: last.run, tree: last.tree, base, planDecision: last.decision, criteria, model, source, start, end: Date.now(), packet, progress: change, recover, wording, skill, policy: POLICY.hash, ...result };
 	saveCap(row);
 }
 
@@ -1042,7 +1172,7 @@ async function round(stage: string, file: string, args: string[]) {
 			if (reread) refuse("the original review is available; check the repair it names");
 			if (!path) refuse("supply --repair-checks with this completed local template:\n" + JSON.stringify({ run: failed.run, findings }, null, 2));
 			try {
-				proof = { run: failed.run, findings: ownerRepairProof(JSON.parse(readFileSync(path, "utf8")), failed.run, findings, cfg.tmpDir) };
+				proof = { run: failed.run, findings: ownerRepairProof(parseData(readFileSync(path, "utf8")), failed.run, findings, cfg.tmpDir) };
 			} catch (e) { return refuse(e instanceof Error ? e.message : "cannot read local repair checks"); }
 		}
 	}
@@ -1100,21 +1230,59 @@ async function round(stage: string, file: string, args: string[]) {
 		: [];
 	const access = `Inspect the required ${stage} for candidate tree ${tree}. Before the score or blocking count, write "Reviewed input: ${stage}" for either verdict if you read it, or "Reviewed input: unavailable" if you could not. For a PASS, write "Could not verify: none" or "Could not verify: optional: <item>" for evidence outside the required review.`;
 	const rules = Object.entries(loaded.ruleBlobs).map(([path, oid]) => `Reviewer rule ${JSON.stringify(path)}: read git cat-file blob ${oid}`).join("\n");
-	const recheckInput = cap?.action === "recheck" ? "\nFocused wording recheck. Inspect the corrected passage against each saved failing case and the neighboring control in the manifest. Give your own verdict." : "";
-	const prompt = `${READ_ONLY}\n${access}\n${rules}\n${CONTRACT}${stage === "plan" ? `\n${PLAN_CARD}` : ""}${binding}\n\n${manifest}${recheckInput}${carried}${deferred.length ? "\n\nPlan evidence to check against this diff or its release readback:\n" + deferred.join("\n") : ""}${baseNotice ? "\n\n" + baseNotice : ""}${move ? "\n\n" + upstreamContext(move, tree) : ""}${delta ? `\n\n${delta.text}` : ""}`;
+	const { cases, binding: candidate } = context(rows, stage, base, tree, rereadOf);
+	const plan = candidate.plan ? git(["show", tree + ":" + candidate.plan]) : "";
+	const registry = local(() => decisions(plan));
+	if (stage === "diff") {
+		const prior = planRounds(rows).find(r => r.run === inForce?.run);
+		for (const [key, label] of prior?.rules ?? []) if (registry.get(key) !== label) refuse("Keep the decided repair rule " + key);
+	}
+	for (const prior of windowOf(rows, stage)) {
+		for (const [key, label] of prior.rules ?? []) {
+			if (registry.get(key) !== label) refuse("Keep the reviewed repair rule " + key);
+		}
+	}
+	const checkFile = flag(args, "--cases");
+	const proposal = neighbors(stage, cap, proof);
+	const checks = cases.length ? local(() => {
+		if (!checkFile) refuse("Run gate cases " + stage + ", check the current candidate and supply --cases <results.json>");
+		const data = readData(checkFile);
+		if (typeof data?.trace !== "string" || realpathSync(checkFile) === realpathSync(data.trace))
+			refuse("Use a separate trace file from the candidate check.");
+		const checked = verify(candidate, cases, readTrace(data, readData(data.trace)), proposal);
+		const previous = countedRounds(rows, stage).at(-1);
+		freshControl(cases, previous?.checks, stage + " " + previous?.run,
+			Object.fromEntries(checked.checks.flatMap(c => c.sources.map(id => [id, c.neighbor]))));
+		const results = (p: typeof checked) => p.checks.map(({ sources, ...check }) => check);
+		if (!cap && !moreRounds && previous?.tree === tree && previous.base === base && previous.checks &&
+			failedAnyway(previous) && digest(results(previous.checks)) === digest(results(checked)))
+			refuse("The same repair and results already failed. Check the other callers or try a different repair.");
+		return checked;
+	}) : undefined;
+	const focused = !!delta && wordingOnly(rows, stage, base, tree, cases);
+	const recovery = cap?.recover?.length ? "\nVerify these retrieved lines on the current candidate: " + cap.recover.join(", ") : "";
+	const evidence = checks ? "\nCandidate results [role,input,observed]. Verify each against the rule independently. Reference an open source as [Open: diff 1 seat 1].\n" +
+		JSON.stringify(reviewSummary(checks)) : "";
+	const guidance = "\nFor a limit or identity rule, start Repair case.at with [AC1@point:limit] followed by a description. Shapes are limit, identity and both. Prefix a measurement with Measurement: before its key. Reuse the key for the same decision. Prefix an unlisted new decision with New: when rules exist. Active rules: " + JSON.stringify([...registry]);
+	const focusText = focused ? "\nFocused wording recheck. Only the cited passage changed. Check its original case and control against the source. Report any behavior change or missing fact." : "";
+	const recheckInput = !focused && cap?.action === "recheck" ? "\nFocused wording recheck. Inspect the corrected passage against each saved failing case and the neighboring control in the manifest. Give your own verdict." : "";
+	const prompt = `${READ_ONLY}\n${access}\n${rules}\n${CONTRACT}${stage === "plan" ? `\n${PLAN_CARD}` : ""}${binding}${guidance}\n\n${manifest}${recheckInput}${focusText}${evidence}${recovery}${carried}${deferred.length ? "\n\nPlan evidence to check against this diff or its release readback:\n" + deferred.join("\n") : ""}${baseNotice ? "\n\n" + baseNotice : ""}${move ? "\n\n" + upstreamContext(move, tree) : ""}${delta ? `\n\n${delta.text}` : ""}`;
 	
 	const resolved = seatsFor(stage as Stage, author, args).map((seat) => seatCall(stage as Stage, seat));
 	const refusals = resolved.filter((c): c is string => typeof c === "string");
 	if (refusals.length) refuse(refusals.join("; "));
 	const calls = resolved as Call[];
+	if (Buffer.byteLength(prompt) > 120_000 && calls.some(c => c.runner === "claude" || c.runner === "codex" || c.command?.some(a => a.includes("{prompt}"))))
+		refuse("Review input exceeds the argument limit. Shorten the manifest or use a file-based reviewer.");
 	for (const c of calls) if (c.noFallback) console.error(`gate: note: ${stage}.${c.seat} runs without its fallback: ${c.noFallback}`);
 	// Only an incomplete round with no real FAIL may lend a pass. A new manifest, policy, model,
 	// author, plan decision or candidate buys a new review even when the changed files look alike.
 	const signature = createHash("sha256").update(JSON.stringify([stage, tree, base, author, decided, POLICY.hash, skill.ran, calls, prompt]));
 	if (skill.ran.includes("unversioned"))
-		for (const file of ["gate.ts", "roster.ts", "config.ts", "agy-review"])
+		for (const file of ["gate.ts", "roster.ts", "config.ts", "checks.ts", "evidence.ts", "cap-decision.ts", "agy-review"])
 			signature.update(readFileSync(join(SKILL_DIR, "Tools", file)));
 	const reviewKey = signature.digest("hex");
+	for (const call of calls) call.validation = { registry, cases };
 	const lastReview = rows.findLast(r => r.kind === "gate");
 	const reusable = !moreRounds && !cap && !args.includes("--reread") && !args.includes("--waive") &&
 		lastReview?.reviewKey === reviewKey && !lastReview.void && !lastReview.cancelled &&
@@ -1133,7 +1301,10 @@ async function round(stage: string, file: string, args: string[]) {
 	}
 	const start = Date.now();
 	const receipt = (fields: object) => {
-		const row = { kind: "gate", reviewKey, accessVersion: 1, stage, run, author, base, tree, start, end: Date.now(), skill, policy: POLICY.hash, prompt: promptFile, baseNotice: baseNotice.trim() || undefined, ponytail, moreRounds, rereadOf, waived: waivedIn(args), capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
+		const row = { kind: "gate", reviewKey, accessVersion: 1, evidenceVersion: 1,
+			checks, focused, rules: [...registry], planSize: plan ? planSize(plan) : undefined, promptBytes: Buffer.byteLength(prompt),
+			stage, run, author, base, tree, start, end: Date.now(), skill, policy: POLICY.hash, prompt: promptFile, baseNotice: baseNotice.trim() || undefined, ponytail, moreRounds, rereadOf, waived: waivedIn(args), capDecision: cap?.run, capAt: cap?.start, delta: delta?.receipt, rule7, decision: decided, ...fields };
+		if (!cancelled && (row as any).seats.every((s: any) => s.verdict)) Object.assign(row, { items: reviewFindings(row) });
 		appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 		keep(row);
 	};
@@ -1338,7 +1509,9 @@ function proceed(args: string[]) {
 	const decision = open.length
 		? { outcome: "override", words: words ?? `${cap.model} decision after plan run ${cap.run}`, capDecision: cap?.run, capAt: cap?.start, open, tasks, findings, next: "implement; the open findings are implementation tasks the diff gate checks" }
 		: { outcome: "pass", limits, seats: round.seats.map((s: any) => ({ seat: s.seat, total: s.card.total })) };
-	const row = { kind: "decision", stage: "plan", run: round.run, tree: round.tree, policy: POLICY.hash, start: Date.now(), ...decision };
+	const earlier = open.length ? active(read(), "plan") : undefined;
+	const path = reviewCriteria(round.base, round.tree, read())?.path;
+	const row = { kind: "decision", stage: "plan", earlier, path, run: round.run, tree: round.tree, policy: POLICY.hash, start: Date.now(), ...decision };
 	if (cap) reserveCap(`cap-plan-${cap.run}.used`);
 	appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 	keep(row);
@@ -1369,7 +1542,7 @@ function split(from: string) {
 	if (source.policy !== POLICY.hash || decided.policy !== POLICY.hash || !criteria || criteria !== criteriaAt(forkPoint(), plans[0]))
 		refuse("the source plan or its review policy differs from the base; run a plan review here");
 	if (decided.outcome === "override" && !Array.isArray(decided.findings)) refuse("the original override lacks its full findings; run a plan review here");
-	const row = { kind: "decision", stage: "plan", outcome: "split", criteria, policy: POLICY.hash, findings: decided.findings ?? [], from, fromRun: decided.run, fromOutcome: decided.outcome, plan: plans[0], start: Date.now() };
+	const row = { kind: "decision", stage: "plan", outcome: "split", criteria, earlier: decided.earlier, policy: POLICY.hash, findings: decided.findings ?? [], from, fromRun: decided.run, fromOutcome: decided.outcome, plan: plans[0], start: Date.now() };
 	appendFileSync(receipts, `${JSON.stringify(row)}\n`);
 	keep(row);
 	console.log(planLine(row));
@@ -1602,6 +1775,18 @@ function record(args: string[]) {
 	// The seats' verdict covers the plan decision in force only when their round was stamped with it.
 	if (round.decision !== decision.start) no(`diff run ${round.run} was not reviewed under the plan decision in force; rerun the round`);
 	if (!closed && !round.seats.every((s: { verdict?: string }) => s.verdict === "PASS")) no(`diff run ${round.run} did not pass on every seat`);
+	if (round.evidenceVersion === 1 && !round.rereadOf) {
+		const before = all.slice(0, all.indexOf(round));
+		const { cases, binding } = context(before, "diff", round.base, round.tree);
+		const cap = before.find(r => r.kind === "cap" && r.stage === "diff" && r.start === round.capAt);
+		const proof = before.find(r => r.kind === "repair-proof" && r.stage === "diff" && r.forRun === round.run);
+		if (cases.length || round.checks) local(() => verify(binding, cases, round.checks, neighbors("diff", cap, proof)));
+		console.log(`Repair evidence: ${cases.length} cases on the reviewed tree; ${round.focused ? "focused wording" : round.delta ? "delta" : "full"} review`);
+		if (binding.plan) {
+			const size = planSize(git(["show", (closed?.tree ?? round.tree) + ":" + binding.plan]));
+			console.log(`Plan size: ${size.form}, ${size.words} words, ${size.bytes} bytes`);
+		}
+	}
 	if (round.policy !== POLICY.hash) no(`the settings changed since diff run ${round.run} (policy ${round.policy ?? "unrecorded"}, now ${POLICY.hash}); rerun the round under them`);
 	// The approval rests on what each seat wrote, not on the receipt alone: its review must still read as a pass.
 	for (const s of round.seats.filter((seat: any) => !closed || seat.verdict === "PASS")) {
@@ -1829,6 +2014,12 @@ const [command, ...rest] = process.argv.slice(2);
 if (command === "record") record(rest);
 else if (command === "pr-exception") prException(rest);
 else if (command === "hook") hook(rest);
+else if (command === "brief") {
+	const plan = planCriteria(forkPoint(), fingerprint(), read());
+	const size = planSize(readFileSync(plan.path, "utf8"));
+	console.log(JSON.stringify({ path: plan.path, ...size }, null, 2));
+}
+else if (command === "cases") showCases(rest[0]);
 else if (command === "decide") await decide(rest[0], rest[1]?.startsWith("--") ? undefined : rest[1], rest);
 else if (command === "review-instruction") reviewInstruction(rest);
 else if (command === "clock") clockEvent(rest);
