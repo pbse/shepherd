@@ -159,7 +159,7 @@ The session model orchestrates and, unless you say otherwise, writes the code. E
 }
 ```
 
-A decider never approves a failing change. It picks the next step among those the evidence allows: review a checked repair, take a smaller repair, track optional work separately, start implementing a settled plan, or ask the owner. A command decider reads `{"state", "options"}` on stdin and prints `{"action", "reason"}`. A decision service is asked in both option orders and must agree with itself. Any failure, doubt or unoffered action goes to the owner. Both hosted services and a command’s JSON input receive fixed choices, review stage, remaining budget, previous action, capped counts by kind, and the repair-check result when applicable. The full evidence stays in the local packet. Use the `private` kind for an owner-only decision.
+A decider never approves a failing change. It picks the next step among those the evidence allows: review a checked repair, take a smaller repair, track optional work separately, start implementing a settled plan, or ask the owner. A command decider reads `{"state", "options"}` on stdin and prints `{"action", "reason"}`. A decision service is asked in both option orders and must agree with itself. Any failure, doubt or unoffered action goes to the owner. Both hosted services and a command’s JSON input receive fixed choices, review stage, remaining budget, previous action, capped counts by kind and by repeated, new and absent decisions (see [repair checks](repairs.md)), and the repair-check result when applicable. The full evidence stays in the local packet. Use the `private` kind for an owner-only decision.
 
 ## Tickets
 
